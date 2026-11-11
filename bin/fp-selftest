@@ -1708,14 +1708,49 @@ FPA_SIGNING_KEY="$ca/rel/keys/inside" "$here/bin/fp-sign" --keygen --catalog "$c
 check "a relative FPA_SIGNING_KEY is the caller's, and --keygen never writes a key in the catalog outside .fpa/" \
   "0 0 0 2 1" "$r1 $r2 $r3 $r4 $?"
 # "(gitignored)" is said only when git ignores the key.
-rm -rf "$ca/gi" "$ca/ng2"; mkdir -p "$ca/gi" "$ca/ng2"
-cp "$ca/cat/index.json" "$ca/gi/"; cp "$ca/cat/index.json" "$ca/ng2/"
-printf '.fpa/\n' > "$ca/gi/.gitignore"; git -C "$ca/gi" init -q 2>/dev/null
-o1=$("$here/bin/fp-sign" --keygen --catalog "$ca/gi" 2>/dev/null </dev/null)
-o2=$("$here/bin/fp-sign" --keygen --catalog "$ca/ng2" 2>/dev/null </dev/null)
-r1=no; case "$o1" in *"(gitignored)"*) r1=said;; esac
-r2=no; case "$o2" in *"gitignored"*) r2=said;; esac
-check "fp-sign says a key is gitignored only when git ignores it" "said no" "$r1 $r2"
+if command -v git >/dev/null 2>&1; then
+  rm -rf "$ca/gi" "$ca/ng2"; mkdir -p "$ca/gi" "$ca/ng2"
+  cp "$ca/cat/index.json" "$ca/gi/"; cp "$ca/cat/index.json" "$ca/ng2/"
+  printf '.fpa/\n' > "$ca/gi/.gitignore"; git -C "$ca/gi" init -q 2>/dev/null
+  o1=$("$here/bin/fp-sign" --keygen --catalog "$ca/gi" 2>/dev/null </dev/null)
+  o2=$("$here/bin/fp-sign" --keygen --catalog "$ca/ng2" 2>/dev/null </dev/null)
+  r1=no; case "$o1" in *"(gitignored)"*) r1=said;; esac
+  r2=no; case "$o2" in *"gitignored"*) r2=said;; esac
+  check "fp-sign says a key is gitignored only when git ignores it" "said no" "$r1 $r2"
+else
+  echo "skip -- no git here; the gitignored check needs it"
+fi
+
+# On a volume that ignores letter case, a key path spelled in another case is still
+# inside the catalog: --keygen refuses it there too.
+mkdir -p "$ca/CaseProbe"
+if [ -d "$ca/caseprobe" ]; then
+  rm -rf "$ca/kc"; cp -R "$ca/cat" "$ca/kc"
+  FPA_SIGNING_KEY="$ca/KC/keys/new" "$here/bin/fp-sign" --keygen --catalog "$ca/kc" >/dev/null 2>&1 </dev/null; r1=$?
+  [ -e "$ca/kc/keys" ]
+  check "--keygen refuses a key path inside the catalog spelled in another letter case" "2 1" "$r1 $?"
+else
+  echo "skip -- this volume tells letter case apart; the case-folding check needs one that does not"
+fi
+# The signature is checked against index.json and staged before allowed_signers
+# is written: index.json changing while it is signed, under a new identity, leaves
+# the signature and allowed_signers as they were.
+rm -rf "$ca/st"; cp -R "$ca/cat" "$ca/st"
+FPA_CATALOG="$ca/st" FPA_SIGNING_KEY="$ca/builder" "$here/bin/fp-sign" >/dev/null 2>&1 </dev/null
+st_sig=$(digest < "$ca/st/index.json.sig"); st_as=$(digest < "$ca/st/allowed_signers")
+rm -f "$ca/slowsign/started"
+PATH="$ca/slowsign:$PATH" FPA_CATALOG="$ca/st" FPA_SIGNING_KEY="$ca/builder" FPA_SIGNING_IDENTITY=renamed.example \
+  "$here/bin/fp-sign" >/dev/null 2>&1 </dev/null &
+pid=$!; i=0; while [ ! -e "$ca/slowsign/started" ] && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+python3 -c 'import json, sys; p = sys.argv[1]; m = json.load(open(p)); m["serial"] += 1; open(p, "w").write(json.dumps(m, indent=2, sort_keys=True) + "\n")' "$ca/st/index.json"
+wait "$pid"; rc=$?
+[ "$(digest < "$ca/st/index.json.sig")" = "$st_sig" ] && [ "$(digest < "$ca/st/allowed_signers")" = "$st_as" ]
+check "index.json changing while it is signed leaves the signature and allowed_signers as they were" "1 0" "$rc $?"
+# A replaced signature keeps its mode, whatever the umask.
+FPA_CATALOG="$ca/st" FPA_SIGNING_KEY="$ca/builder" "$here/bin/fp-sign" >/dev/null 2>&1 </dev/null
+chmod 664 "$ca/st/index.json.sig"
+(umask 077; FPA_CATALOG="$ca/st" FPA_SIGNING_KEY="$ca/builder" "$here/bin/fp-sign" >/dev/null 2>&1 </dev/null); rc=$?
+check "a replaced signature keeps its mode under a tight umask" "0 664" "$rc $(python3 -c 'import os, stat, sys; print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode))[2:])' "$ca/st/index.json.sig")"
 
 # Under a Latin-1 locale, a principal outside ASCII is still the same principal.
 l1=$(locale -a 2>/dev/null | grep -i -m1 -E '^[a-z][a-z]_[A-Z][A-Z]\.(ISO8859-1|iso88591)$')
@@ -1723,12 +1758,16 @@ if [ -n "$l1" ]; then
   ssh-keygen -q -t ed25519 -N "" -C wide2 -f "$ca/wide2" >/dev/null 2>&1
   ssh-keygen -q -s "$ca/authority" -I wide2 -n "tëam@docs.example.org" -V -5m:+1d "$ca/wide2.pub" >/dev/null 2>&1
   rm -rf "$ca/lat" "$ca/latw" "$ca/latw2"; cp -R "$ca/cat" "$ca/lat"; cp "$ca/ws/allowed_signers" "$ca/lat/allowed_signers"
+  python3 -c 'import json, sys; p = sys.argv[1]; m = json.load(open(p)); m["base"] = sys.argv[2]
+open(p, "w").write(json.dumps(m, indent=2, sort_keys=True) + "\n")' "$ca/lat/index.json" "$ca/lat/prompts"
   mkdir -p "$ca/latw" "$ca/latw2"; cp "$ca/ws/allowed_signers" "$ca/latw/"; cp "$ca/ws/allowed_signers" "$ca/latw2/"
   LC_ALL="$l1" FPA_CATALOG="$ca/lat" FPA_SIGNING_KEY="$ca/wide2" FPA_SIGNING_CERT="$ca/wide2-cert.pub" "$here/bin/fp-sign" >/dev/null 2>&1 </dev/null; r1=$?
-  o1=$(FPA_WORKSPACE="$ca/latw" "$here/bin/fp-verify" --from "$ca/lat" 2>/dev/null </dev/null | grep '^manifest verified')
-  o2=$(LC_ALL="$l1" FPA_WORKSPACE="$ca/latw2" "$here/bin/fp-verify" --from "$ca/lat" 2>/dev/null </dev/null | grep '^manifest verified')
+  o1=$(FPA_WORKSPACE="$ca/latw" "$here/bin/fp-verify" --from "$ca/lat" 2>/dev/null </dev/null); v1=$?
+  o2=$(LC_ALL="$l1" FPA_WORKSPACE="$ca/latw" "$here/bin/fp-verify" --from "$ca/lat" 2>/dev/null </dev/null); v2=$?
+  o1=$(printf '%s\n' "$o1" | grep '^manifest verified'); o2=$(printf '%s\n' "$o2" | grep '^manifest verified')
   r2=different; [ -n "$o1" ] && [ "$o1" = "$o2" ] && r2=same
-  check "under a Latin-1 locale a principal outside ASCII signs, and verifies under the same name" "0 same" "$r1 $r2"
+  check "under a Latin-1 locale a principal outside ASCII signs, and one workspace verifies it under either locale as one signer" \
+    "0 0 0 same" "$r1 $v1 $v2 $r2"
 else
   echo "skip -- no Latin-1 locale here; the locale check needs one"
 fi
