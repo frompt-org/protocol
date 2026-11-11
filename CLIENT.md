@@ -103,7 +103,9 @@ Adds the `managed` context: no human at use time, so a signature authorizes.
 - **MAY** trust an authority instead of a key (§M7b). It then **MUST** accept a certificate
   signature only through a `cert-authority` line for the authority that signed it, read that
   authority from the certificate itself, refuse a certificate naming other than exactly one
-  principal, and key floors and bindings by authority and principal together.
+  principal, and key floors and bindings by authority and principal together. It **MUST** tell
+  a certificate signature from the key type inside the signature, not from a verifier's report,
+  and refuse a certificate signature file holding anything besides the armored signature.
 - **MUST** compute digests over exact bytes (§M8); a client that reads text first has a
   line-ending bug that hashes a CRLF copy identical to its LF original.
 - **MUST** fail closed — exit non-zero, adopt nothing — when it cannot fetch or verify the

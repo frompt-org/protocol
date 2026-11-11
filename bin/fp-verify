@@ -24,6 +24,9 @@
 # fail closed -- falling back to an unsigned fetch turns a policy boundary into
 # a suggestion at the moment it matters (FPA.md AC4).
 set -uo pipefail
+# Names and principals are read as UTF-8 whatever the locale says, so a signer is
+# named the same under every locale.
+export PYTHONUTF8=1
 tools=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # Two places (bin/fpa_roots.py). The catalog is whose manifest is checked when
 # there is no --from: FPA_CATALOG, else this checkout, never a directory found on

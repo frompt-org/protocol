@@ -52,7 +52,7 @@ Every tool is a plain script in [`bin/`](../../bin/). Each prints its full usage
 |---|---|---|
 | `FPA_CATALOG` | the **catalog** a publisher signs: `frompt-catalog.json`, `prompts/`, `index.json`, its signature, the published `allowed_signers`, `.fpa/signing_key` | for `fp-index`, `fp-sign` and `fp-publish`: the nearest directory upward holding `frompt-catalog.json`, else the tool checkout. For `fp-resolve`, `fp-lock` and `fp-verify`: the tool checkout, never a directory found on disk |
 | `FPA_WORKSPACE` | the **workspace** a client trusts from: `allowed_signers`, `fpa.registered`, `fpa.lock`, `.fpa/` floors, catalog bindings and adoption record | the tool checkout |
-| `FPA_SIGNING_KEY` · `FPA_SIGNING_IDENTITY` | the key `fp-sign` uses, and the name it publishes it under | `<catalog>/.fpa/signing_key` · the catalog's `identity` |
+| `FPA_SIGNING_KEY` · `FPA_SIGNING_IDENTITY` | the key `fp-sign` uses, and the name it publishes it under. A relative path is taken from where you stand, and `fp-sign --keygen` refuses a path inside the catalog but outside `.fpa/` | `<catalog>/.fpa/signing_key` · the catalog's `identity` |
 | `FPA_SIGNING_CERT` | a certificate for that key: `fp-sign` then signs as the certificate (FPA M7b) and publishes no key line. It is used only when named — never a `<key>-cert.pub` found beside the key — and may be kept in any directory. It must certify the signing key, name exactly one principal, and come from an authority with a `cert-authority` line in the catalog's `allowed_signers`; one that does not is exit 2, and the existing signature is left as it was | unset: the key signs as itself |
 | `FPA_VALIDITY_DAYS` | how long a manifest `fp-index` writes stays valid, at most 90 days | the catalog's `validity_days`, else 30 |
 
