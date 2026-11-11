@@ -270,9 +270,10 @@ def parse_lock(path):
 # forgot what it had accepted, so every reader refuses, naming the file.
 STATE = {"floors": "manifest-serials.json", "signers": "catalog-signers.json",
          "addresses": "catalog-addresses.json",
-         # The name each key had when an unregister took it out of the trust root,
-         # by fingerprint: a key registered again gets its name back, and with it
-         # the floors and bindings recorded under that name.
+         # The trust-root line each key had when an unregister took it out, by
+         # fingerprint (read_names): registered again at an address the workspace
+         # binds to that name, a key gets its line back, and with it the floors
+         # and bindings recorded under its name.
          "names": "key-names.json"}
 
 
@@ -324,6 +325,49 @@ def read_trust_state(ws):
     for base, signer in implied.items():
         signers.setdefault(base, signer)
     return floors, signers, read_state(ws, "addresses")
+
+
+_FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
+_KEPT_PRINCIPAL = re.compile(r"at:[A-Za-z0-9._~/:@+%-]+|[A-Za-z0-9][A-Za-z0-9._@+-]*")
+
+
+def kept_line_ok(line):
+    """A trust-root line fit to be kept for a key and written back: one line, one
+    plain principal (a derived name, or a name as older clients wrote them), a
+    key, and no cert-authority option."""
+    if not isinstance(line, str) or any(c in line for c in "\r\n\0"):
+        return False
+    e = signers_entry(line)
+    return bool(e) and bool(_KEPT_PRINCIPAL.fullmatch(e[0])) and \
+        "cert-authority" not in [n for n, _ in e[1]]
+
+
+def read_names(ws):
+    """fingerprint -> the trust-root line its key had when an unregister took it
+    out: {} when there is none. Read as strictly as the other state: a file that
+    exists and is not exactly what this tool writes is a refusal."""
+    path = state_path(ws, "names")
+    d = path.parent
+    if os.path.lexists(d) and not (d.is_dir() and os.access(d, os.R_OK | os.X_OK)):
+        raise StateError(f"{d} is not a directory this tool can read")
+    if not os.path.lexists(path):
+        return {}
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError, RecursionError) as exc:
+        raise StateError(f"{path} cannot be read ({type(exc).__name__})") from None
+    keys = data.get("keys") if isinstance(data, dict) else None
+    if not (isinstance(data, dict) and set(data) == {"version", "keys"} and data["version"] == 1
+            and isinstance(keys, dict)
+            and all(isinstance(k, str) and _FINGERPRINT.fullmatch(k) and kept_line_ok(v)
+                    for k, v in keys.items())):
+        raise StateError(f"{path} is not in the form this tool writes")
+    return dict(keys)
+
+
+def write_names(ws, names):
+    write_text_atomic(state_path(ws, "names"),
+                      json.dumps({"version": 1, "keys": names}, indent=2, sort_keys=True) + "\n")
 
 
 def write_state(ws, kind, data):
@@ -411,23 +455,37 @@ _KEEP = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012345678
 DERIVED = re.compile(r"at:[A-Za-z0-9._~/:@+%-]+")
 
 
+_NUMBERISH = re.compile(r"0[xX][0-9A-Fa-f]*|[0-9]+")
+
+
 def _host(host):
-    """One spelling for an IP literal host: an IPv6 address compressed, an IPv4
-    address as four decimal numbers. A host that is all digits and dots but not
-    four decimal numbers (127.1, say) is refused: resolvers read it as an address
+    """One spelling for an IP literal host, written here rather than left to the
+    Python version: an IPv6 address compressed, an IPv4-mapped one as
+    ::ffff:a.b.c.d, a zone id after one `%` whether it was written %25 or %; an
+    IPv4 address as four decimal numbers. A host whose every dot-separated part is
+    a number, decimal or hex, and that is not four decimal numbers (127.1,
+    127.0x0.0.1, 0x7f000001) is refused: resolvers read such a host as an address,
     in more than one way."""
     import ipaddress
     bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
     if ":" in bare:
+        addr, pct, zone = bare.partition("%")
+        if pct and zone.startswith("25") and len(zone) > 2:
+            zone = zone[2:]
         try:
-            return f"[{ipaddress.IPv6Address(bare).compressed}]"
+            a = ipaddress.IPv6Address(addr)
         except ValueError:
             raise ValueError(f"{host} is not an IPv6 address") from None
-    if re.fullmatch(r"[0-9.]+|0[xX][0-9A-Fa-f.xX]*", bare):
+        text = f"::ffff:{a.ipv4_mapped}" if a.ipv4_mapped else a.compressed
+        return f"[{text}%{zone}]" if pct else f"[{text}]"
+    parts = bare.split(".")
+    if parts and all(_NUMBERISH.fullmatch(x) for x in parts):
         try:
-            return str(ipaddress.IPv4Address(bare))
+            canonical = str(ipaddress.IPv4Address(bare))
         except ValueError:
-            raise ValueError(f"{host}: write an IPv4 address as four decimal numbers") from None
+            canonical = None
+        if canonical != bare:
+            raise ValueError(f"{host}: write an IPv4 address as four decimal numbers")
     return host
 
 
@@ -488,6 +546,15 @@ def unescape_name(name):
             raw.append(ord(body[i]))
             i += 1
     return raw.decode("utf-8", "surrogateescape")
+
+
+def address_key(address):
+    """The spelling fp-verify binds an address under (catalog-addresses.json): a
+    directory as its real path, a URL or gh: address normalised like a base."""
+    s = address.rstrip("/") or address
+    if not (s.startswith("gh:") or "://" in s):
+        s = os.path.realpath(s)
+    return normalize_base(s)
 
 
 def derived_name(address):

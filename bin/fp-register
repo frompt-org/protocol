@@ -27,9 +27,11 @@ the repository in lower case and its ref; for a directory its real path -- every
 other character written %XX. The name the catalog serves is shown, as its own
 claim, and not used. The http and https forms of one address share a name on
 purpose, so a different key for the other scheme is refused like any other new
-key at a registered address. A key keeps the name this workspace gave it: while it
-is in the trust root, and when it is registered again after an unregister, so the
-floors and bindings recorded under that name still apply.
+key at a registered address. A key keeps the name this workspace gave it while it
+is in the trust root. An unregister that removes a key keeps its line; registered
+again at an address this workspace already binds to that name, the key gets the
+line back, so the floors and bindings recorded under it still apply. At any other
+address it is named after that address.
 
     fp-register --check-names lists every trust-root name, the addresses its key is
     registered at and what kind of name it is, and changes nothing. Exit 1 when
@@ -68,7 +70,11 @@ import tempfile
 # run that did not start that way starts again, once, with the same arguments.
 if __name__ == "__main__" and not sys.flags.utf8_mode:
     os.environ["PYTHONUTF8"] = "1"
-    os.execv(sys.executable, [sys.executable] + sys.argv)
+    try:
+        flags = subprocess._args_from_interpreter_flags()
+    except Exception:  # noqa: BLE001 -- an interpreter without the helper keeps none
+        flags = []
+    os.execv(sys.executable, [sys.executable] + flags + ["-X", "utf8"] + sys.argv)
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import fpa_roots  # noqa: E402
@@ -183,11 +189,12 @@ class TooLong(Exception):
     """A derived name longer than this client writes."""
 
 
-def extend_trust(lines, local, entries, kept_names):
+def extend_trust(lines, local, entries, kept_lines):
     """Add publisher keys to a trust root. A key already there keeps the name it has
     (FPA.md M7a), so one publisher's key reached at two addresses is one signer; a
-    key an unregister took out gets back the name it had (kept_names, by
-    fingerprint), unless another key holds it now. A name is what a verification
+    key an unregister took out gets back the line it had (kept_lines, by
+    fingerprint, only those the caller found bound to this address), unless
+    another key holds its name now. A name is what a verification
     reports ("signed by X"), so two different keys may not share one: the second is
     refused rather than silently skipped or added -- which is also what makes a new
     key at a registered address a refusal, never a silent rotation."""
@@ -206,10 +213,10 @@ def extend_trust(lines, local, entries, kept_names):
         principal, key = k
         if key in keys:
             continue
-        before = kept_names.get(fingerprint(key))
-        if before and fpa_roots.principal_key(before) not in names:
-            principal = before
-            line = f"{before} {line.split(None, 1)[1]}"
+        back = kept_lines.get(fingerprint(key))
+        back_k = key_of(back) if back else None
+        if back_k and back_k[1] == key and fpa_roots.principal_key(back_k[0]) not in names:
+            principal, line = back_k[0], back
         elif len(principal) > fpa_roots.MAX_DERIVED_NAME:
             raise TooLong(principal)
         held = names.get(fpa_roots.principal_key(principal))
@@ -271,11 +278,16 @@ class Trial:
     def __init__(self):
         # A workspace whose state cannot be read is not one to register into.
         fpa_roots.read_trust_state(WS)
+        fpa_roots.read_names(WS)
         self.dir = pathlib.Path(tempfile.mkdtemp(prefix="fp-register-"))
         for name in self.FILES:
             if (WS / name).exists():
                 (self.dir / name).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(WS / name, self.dir / name)
+                try:
+                    shutil.copyfile(WS / name, self.dir / name)
+                except OSError as exc:
+                    self.discard()
+                    raise fpa_roots.StateError(f"{WS / name} cannot be read ({type(exc).__name__})") from None
         self.trust = self.dir / "allowed_signers"
         # What the trial started from. commit() folds in only what this run added on
         # top of it, never the copy as a whole: the copy is a snapshot, and the
@@ -356,16 +368,16 @@ class Trial:
                               f"{now_name[record['fingerprint']]} now, not as "
                               f"{trial_name.get(record['fingerprint'])} as when this registration "
                               "began -- register again")
-            kept_names = fpa_roots.read_state(WS, "names")
+            kept_lines = fpa_roots.read_names(WS)
             in_use = {fpa_roots.principal_key(n) for n in now_name.values()}
-            left = {f: n for f, n in kept_names.items()
-                    if f not in now_name and fpa_roots.principal_key(n) not in in_use}
+            left = {f: l for f, l in kept_lines.items()
+                    if f not in now_name and fpa_roots.principal_key(key_of(l)[0]) not in in_use}
             entries[base] = record
             fpa_roots.write_state(WS, "floors", floors)
             fpa_roots.write_state(WS, "signers", signers)
             fpa_roots.write_state(WS, "addresses", addresses)
-            if left != kept_names:
-                fpa_roots.write_state(WS, "names", left)
+            if left != kept_lines:
+                fpa_roots.write_names(WS, left)
             fpa_roots.write_text_atomic(FILE, render(entries))
             if new:
                 fpa_roots.write_text_atomic(local, "\n".join(have + new) + "\n")
@@ -377,10 +389,11 @@ class Refused(Exception):
     """A registration this run will not record."""
 
 
-def drop_key(fp):
-    """Remove the trust-root lines for the key with this fingerprint, keeping the name
-    it had: registered again, the key gets it back, and with it the floors and
-    bindings recorded under that name."""
+def drop_key(fp, kept_lines):
+    """Remove the trust-root lines for the key with this fingerprint, keeping the line
+    it had -- options included -- when it is one that may be written back (one plain
+    name, no authority): registered again at an address bound to that name, the key
+    gets it back, and with it the floors and bindings recorded under the name."""
     local = WS / "allowed_signers"
     if not local.exists():
         return 0
@@ -389,13 +402,13 @@ def drop_key(fp):
         k = key_of(line)
         if k and fingerprint(k[1]) == fp:
             dropped += 1
-            had = had or k[0]
+            had = had or line.strip()
             continue
         keep.append(line)
     if dropped:
-        kept_names = fpa_roots.read_state(WS, "names")
-        kept_names[fp] = had
-        fpa_roots.write_state(WS, "names", kept_names)
+        if fpa_roots.kept_line_ok(had):
+            kept_lines[fp] = had
+            fpa_roots.write_names(WS, kept_lines)
         fpa_roots.write_text_atomic(local, "\n".join(keep) + ("\n" if keep else ""))
     return dropped
 
@@ -442,6 +455,10 @@ def main(argv):
         # writes the same two files.
         try:
             with fpa_roots.state_lock(WS):
+                # Everything is read, and refused if it cannot be, before anything
+                # changes: an unregister that stops half way is not one.
+                fpa_roots.read_trust_state(WS)
+                kept_lines = fpa_roots.read_names(WS)
                 entries = parse()
                 if base not in entries:
                     print(f"fp-unregister: {base} is not registered", file=sys.stderr)
@@ -455,7 +472,7 @@ def main(argv):
                 # that name too; at an address whose catalog is bound to another name, it
                 # is refused until that binding is cleared (FPA.md M6b).
                 if not any(e["fingerprint"] == gone["fingerprint"] for e in entries.values()):
-                    if drop_key(gone["fingerprint"]):
+                    if drop_key(gone["fingerprint"], kept_lines):
                         print(f"  its key {gone['fingerprint']} is removed from the trust root")
             if not entries:
                 print("  fpa.registered is now empty. It still opts this workspace into the model, so\n"
@@ -523,6 +540,10 @@ def register(argv, entries, base, name, pin, who, trial):
         src = fpa_roots.flag_value(argv, "--trust", "fp-register")
         trusted_text = pathlib.Path(src).read_text()
         fps = {fingerprint(key_of(l)[1]) for l in trusted_text.splitlines() if key_of(l)}
+        if None in fps:
+            print(f"fp-register: {src} holds a key that cannot be read. Do not register it.",
+                  file=sys.stderr)
+            return 1
         if len(fps) != 1:
             print(f"fp-register: {src} holds {len(fps)} keys; a registration trusts one. Give a "
                   "file with the publisher's key alone, or its fingerprint with --key.",
@@ -578,8 +599,14 @@ def register(argv, entries, base, name, pin, who, trial):
         except ValueError as exc:
             print(f"fp-register: {exc}. Do not register it.", file=sys.stderr)
             return 1
-        if extend_trust([line for _, line in served], trial.trust, entries,
-                        fpa_roots.read_state(trial.dir, "names")) is None:
+        # A kept line comes back only at an address this workspace already binds, to
+        # a catalog bound to that line's name: the address it was registered at, or
+        # another it verified under that name.
+        _f, t_signers, t_addresses = fpa_roots.read_trust_state(trial.dir)
+        bound = t_signers.get(t_addresses.get(fpa_roots.address_key(base), ""), None)
+        kept_here = {f: l for f, l in fpa_roots.read_names(trial.dir).items()
+                     if bound is not None and key_of(l)[0] == bound}
+        if extend_trust([line for _, line in served], trial.trust, entries, kept_here) is None:
             return 1
         claims = [claimed for claimed, _ in served]
 
@@ -602,7 +629,7 @@ def register(argv, entries, base, name, pin, who, trial):
     proc = subprocess.CompletedProcess(child.args, child.returncode, out, err)
     if proc.returncode != 0:
         # fp-verify's whole reason, remedy included: what to clear, and where.
-        why = "\n".join("  " + l for l in proc.stderr.strip().splitlines())
+        why = "\n".join("  " + l for l in proc.stderr.strip().replace(str(trial.dir), str(WS)).splitlines())
         print(f"fp-register: cannot verify {base} -- refusing to record consent to a catalog "
               f"this workspace cannot check.\n{why}", file=sys.stderr)
         return 1
@@ -674,7 +701,8 @@ def check_names(entries):
     local = WS / "allowed_signers"
     lines = local.read_text().splitlines() if local.exists() else []
     _floors, signers, _addresses = fpa_roots.read_trust_state(WS)
-    kept_names = fpa_roots.read_state(WS, "names")
+    kept_lines = fpa_roots.read_names(WS)
+    kept_names = {f: key_of(l)[0] for f, l in kept_lines.items()}
     by_fp = {}
     for b, e in entries.items():
         by_fp.setdefault(e["fingerprint"], []).append(b)
@@ -721,6 +749,9 @@ def check_names(entries):
             continue
         print(f"{'binding':<30} {b} -> {fpa_roots.printable_name(signer)}  no trust-root line names this signer")
         flagged += 1
+    for f, l in sorted(kept_lines.items()):
+        print(f"{'kept':<30} {fpa_roots.printable_name(key_of(l)[0])}  {f}  for when this key is "
+              f"registered again; delete its entry from {fpa_roots.state_path(WS, 'names')} to forget it")
     if not lines and not signers:
         print("the trust root is empty")
     return 1 if flagged else 0

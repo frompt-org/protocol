@@ -71,7 +71,8 @@ to a publisher once.
   the catalog serves must match before it is trusted (§M7a).
 - **MUST** write a registered key into its trust root under a name it derives from the address
   it registered, never the name the catalog serves; keep the name a key has, also when it is
-  registered again after an unregister; and refuse a different key for a name in use, the
+  registered again after an unregister at an address bound to that name; and refuse a
+  different key for a name in use, the
   `http` and `https` forms of one address being one name (§M7a).
 - **MUST** refuse to resolve bytes that appear in no manifest, with a non-zero exit. Printing a
   document and returning success is how unindexed text becomes an adoption.

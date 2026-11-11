@@ -85,29 +85,33 @@ ignored() { git -C "$here" check-ignore -q -- "$key" 2>/dev/null; }
 if [ -n "$keygen" ]; then
   # Inside the catalog a private key goes only under .fpa/, which the catalog's
   # .gitignore keeps out; anywhere else in it would be published with it.
-  # Decided by the directories themselves (device and inode), not by how a path is
-  # spelled: on a volume that ignores letter case, CATALOG/keys is catalog/keys.
+  # Decided as the system will resolve the path when it writes the key: links
+  # followed and `..` taken after them (realpath, never a fold of the spelling),
+  # then compared by device and inode, so a volume that ignores letter case is
+  # covered too. Inside the catalog the key must be a file under its .fpa/
+  # directory -- not .fpa itself.
   where=$(python3 -c 'import os, sys
-key, here = os.path.abspath(sys.argv[1]), sys.argv[2]
+key, here = os.path.realpath(sys.argv[1]), sys.argv[2]
 ident = lambda st: (st.st_dev, st.st_ino)
 cat = ident(os.stat(here))
 fpa = ident(os.stat(os.path.join(here, ".fpa"))) if os.path.isdir(os.path.join(here, ".fpa")) else None
-# the deepest part of the key path that exists, and the first name below it
-p, below = key, None
-while not os.path.exists(p):
-    p, below = os.path.split(p)[0], os.path.split(p)[1]
-q = os.path.realpath(p)
+# the deepest part of the resolved path that exists, and the names below it
+q, below = key, []
+while not os.path.lexists(q):
+    q, name = os.path.split(q)
+    below.insert(0, name)
+q = os.path.realpath(q)
 where = "outside"
 while True:
     st = ident(os.stat(q))
     if fpa is not None and st == fpa:
-        where = "fpa"; break
+        where = "fpa" if below else "catalog"; break
     if st == cat:
-        where = "fpa" if below == ".fpa" else "catalog"; break
+        where = "fpa" if len(below) >= 2 and below[0] == ".fpa" else "catalog"; break
     parent = os.path.dirname(q)
     if parent == q:
         break
-    below, q = os.path.basename(q), parent
+    below.insert(0, os.path.basename(q)); q = parent
 print(where)' "$key" "$here")
   if [ "$where" = catalog ]; then
     echo "fp-sign: $key is inside the catalog $here but not under its .fpa/, so it would be" >&2
@@ -240,15 +244,16 @@ fi
 # both files back as they were.
 [ ! -f index.json.sig ] || cp -p index.json.sig "$pair/old-index.json.sig" || { echo "fp-sign: cannot keep a copy of index.json.sig" >&2; exit 1; }
 [ ! -f allowed_signers ] || cp -p allowed_signers "$pair/old-allowed_signers" || { echo "fp-sign: cannot keep a copy of allowed_signers" >&2; exit 1; }
-restore() { # put back what was there before this run, each file whole
-  local f
+restore() { # put back what was there before this run, each file whole; prints what it could not
+  local f failed=""
   for f in index.json.sig allowed_signers; do
     if [ -f "$pair/old-$f" ]; then
-      cp -p "$pair/old-$f" "$placing" && mv -f "$placing" "$f"
+      { cp -p "$pair/old-$f" "$placing" && mv -f "$placing" "$f"; } 2>/dev/null || failed="$failed $f"
     else
-      rm -f "$f"
+      rm -f "$f" 2>/dev/null || failed="$failed $f"
     fi
   done
+  printf '%s' "${failed# }"
 }
 stage
 # Merge, do not overwrite: allowed_signers is also this workspace's trust root
@@ -271,9 +276,14 @@ place
 # And once more in place, against the allowed_signers just written.
 if ! ssh-keygen -Y verify -f allowed_signers -I "$identity" -n foreign-prompts \
      -s index.json.sig < index.json >/dev/null 2>&1; then
-  restore
   echo "fp-sign: the signature in place does not verify against allowed_signers -- refusing to claim success" >&2
-  echo "  index.json.sig and allowed_signers are as they were." >&2
+  left=$(restore)
+  if [ -z "$left" ]; then
+    echo "  index.json.sig and allowed_signers are as they were." >&2
+  else
+    echo "fp-sign: could not put back: $left. Those files are as this run left them, and" >&2
+    echo "  index.json.sig may not verify against allowed_signers: run fp-sign again, or restore them by hand." >&2
+  fi
   exit 1
 fi
 fingerprint=$(ssh-keygen -lf "$key.pub" | awk '{print $2}')
