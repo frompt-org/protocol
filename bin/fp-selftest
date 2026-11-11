@@ -1253,8 +1253,8 @@ grep -q "^$sh/sb " "$cw5/fpa.registered"
 check "a registration whose already-trusted key is removed meanwhile is refused" "0 1 1 1" "$r1 $r2 $r3 $?"
 
 # --- names a workspace derives (FPA.md M7a) ---------------------------------------
-# squat-end-to-end: a catalog registered first that serves another catalog's name
-# takes nothing from it; the other registers after it, under its own address's name.
+# served-name-not-trusted-end-to-end: a catalog registered first under a name another
+# catalog also serves takes nothing from it; the other registers and verifies.
 mkcat "$sh/sq-evil" https://evil.example catalog.acme.example; mkcat "$sh/sq-real" https://catalog.acme.example
 sqw="$sh/sqw"; mkdir -p "$sqw"
 FPA_WORKSPACE="$sqw" "$here/bin/fp-register" "$sh/sq-evil" --key "$(keyof "$sh/sq-evil")" >/dev/null 2>&1 </dev/null; r1=$?
@@ -1262,7 +1262,7 @@ FPA_WORKSPACE="$sqw" "$here/bin/fp-register" "$sh/sq-real" --key "$(keyof "$sh/s
 out=$(FPA_WORKSPACE="$sqw" "$here/bin/fp-verify" hello --from "$sh/sq-real" --context registered 2>/dev/null </dev/null); r3=$?
 printf '%s' "$out" | grep -qF "signed by $(dname "$sh/sq-real") "; r4=$?
 grep -q '^catalog\.acme\.example ' "$sqw/allowed_signers"
-check "squat-end-to-end: a catalog serving another's name first takes nothing; the other registers and verifies" \
+check "served-name-not-trusted-end-to-end: a catalog serving another's name first takes nothing; the other registers and verifies" \
   "0 0 0 0 1" "$r1 $r2 $r3 $r4 $?"
 # A workspace written before names were derived holds the served name; the
 # read-only check finds it, and an unregister removes it.
