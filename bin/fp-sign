@@ -134,6 +134,8 @@ fi
 # is verified there; only then is it put in place, by a rename in the catalog. A
 # run that cannot sign, whose signature does not verify, or that is stopped part
 # way leaves the existing index.json.sig exactly as it was.
+# A KILL cannot be trapped: one between the copy and the rename leaves the hidden
+# .index.json.sig.<pid> beside index.json, and nothing else.
 pair=""; placing="$here/.index.json.sig.$$"
 trap '[ -z "$pair" ] || rm -rf "$pair"; rm -f "$placing"' EXIT
 trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
@@ -234,6 +236,20 @@ if ! ssh-keygen -Y verify -f "$pair/allowed_signers" -I "$identity" -n foreign-p
   refuse "the signature $key made does not verify against $key.pub" \
     "Is $key.pub the public half of $key?"
 fi
+# What is there now, so that a signature that fails its last check in place puts
+# both files back as they were.
+[ ! -f index.json.sig ] || cp -p index.json.sig "$pair/old-index.json.sig" || { echo "fp-sign: cannot keep a copy of index.json.sig" >&2; exit 1; }
+[ ! -f allowed_signers ] || cp -p allowed_signers "$pair/old-allowed_signers" || { echo "fp-sign: cannot keep a copy of allowed_signers" >&2; exit 1; }
+restore() { # put back what was there before this run, each file whole
+  local f
+  for f in index.json.sig allowed_signers; do
+    if [ -f "$pair/old-$f" ]; then
+      cp -p "$pair/old-$f" "$placing" && mv -f "$placing" "$f"
+    else
+      rm -f "$f"
+    fi
+  done
+}
 stage
 # Merge, do not overwrite: allowed_signers is also this workspace's trust root
 # for OTHER publishers' catalogs, and an earlier version replaced the whole file
@@ -255,7 +271,9 @@ place
 # And once more in place, against the allowed_signers just written.
 if ! ssh-keygen -Y verify -f allowed_signers -I "$identity" -n foreign-prompts \
      -s index.json.sig < index.json >/dev/null 2>&1; then
+  restore
   echo "fp-sign: the signature in place does not verify against allowed_signers -- refusing to claim success" >&2
+  echo "  index.json.sig and allowed_signers are as they were." >&2
   exit 1
 fi
 fingerprint=$(ssh-keygen -lf "$key.pub" | awk '{print $2}')
