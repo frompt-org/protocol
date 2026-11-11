@@ -24,6 +24,15 @@ export TMPDIR="$suite_tmp"
 trap 'rm -rf "$suite_tmp"' EXIT
 trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
 
+# scratchdir: a new directory inside the suite's own -- never a bare `mktemp -d`,
+# which on macOS ignores TMPDIR and would outlive a killed run.
+scratchdir() {
+  mktemp -d "$suite_tmp/s.XXXXXXXX" 2>/dev/null \
+    || { local d="$suite_tmp/s-$$-$RANDOM"; mkdir -p "$d" && printf '%s\n' "$d"; }
+}
+# digest: a content hash that needs nothing beyond python3 (digest is not everywhere,
+# and two empty outputs compare equal).
+digest() { python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'; }
 check() { # check <name> <expected> <actual>
   if [ "$2" = "$3" ]; then printf 'ok   %s\n' "$1"
   else printf 'FAIL %s (expected exit %s, got %s)\n' "$1" "$2" "$3"; fails=$((fails + 1)); fi
@@ -84,7 +93,7 @@ for flow in linear loop state-machine rubric interpreter interview; do
     --author ci 2>/dev/null | "$lint" -q - >/dev/null 2>&1
   check "fp-new -f $flow scaffolds a valid prompt" 0 $?
 done
-scaf=$(mktemp -d 2>/dev/null || echo "/tmp/fp-scaf-$$")
+scaf=$(scratchdir)
 "$new" demo-out -c i-have-read-this-and-accept-what-it-does -o "$scaf" --author ci >/dev/null 2>&1
 [ -f "$scaf/demo-out/1.0.0.frompt.md" ]
 check "fp-new -o writes <dir>/<id>/<version>.frompt.md, the layout fp-index reads" 0 $?
@@ -162,7 +171,7 @@ check "probe: sections hidden in an HTML comment do not count" 1 $?
 "$here/bin/fp-claimcheck" "$here" >/dev/null 2>&1
 check "docs claims match the implementation" 0 $?
 
-claimscratch=$(mktemp -d 2>/dev/null || echo "/tmp/fp-claims-$$")
+claimscratch=$(scratchdir)
 mkdir -p "$claimscratch/bin"
 cp "$here/FPA.md" "$claimscratch/FPA.md"
 cp "$here/bin/fp-lint" "$claimscratch/bin/fp-lint"
@@ -193,7 +202,7 @@ check "fp-resolve refuses an id the index does not carry" 1 $?
 # The newest pr-review, from the manifest -- these checks once named 2.0.0 and broke
 # the day 2.0.1 was published.
 prl=$(python3 -c "import json,sys; m=json.load(open(sys.argv[1])); print([p for p in m['prompts'] if p['id']=='pr-review'][0]['latest'])" "$here/index.json")
-tamper=$(mktemp -d 2>/dev/null || echo "/tmp/fp-tamper-$$"); mkdir -p "$tamper"
+tamper=$(scratchdir); mkdir -p "$tamper"
 mkdir -p "$tamper/pr-review"
 cp "$here/prompts/pr-review/1.2.0.frompt.md" "$tamper/pr-review/$prl.frompt.md"
 printf '\n<!-- published by nobody -->\n' >> "$tamper/pr-review/$prl.frompt.md"
@@ -209,7 +218,7 @@ check "fpa.lock is in sync with the prompts" 0 $?
 "$here/bin/fp-resolve" pr-review --base "$here/prompts" --lock --record >/dev/null 2>&1
 check "fp-resolve --lock accepts a prompt at its pin" 0 $?
 
-moved=$(mktemp -d 2>/dev/null || echo "/tmp/fp-moved-$$"); mkdir -p "$moved"
+moved=$(scratchdir); mkdir -p "$moved"
 cp -R "$here"/prompts/. "$moved/"
 printf '\n<!-- moved since it was pinned -->\n' >> "$moved/pr-review/$(awk '$1=="pr-review" {print $2; exit}' "$here/fpa.lock").frompt.md"
 "$here/bin/fp-resolve" pr-review --base "$moved" --lock --record >/dev/null 2>&1
@@ -225,7 +234,7 @@ if [ -f "$here/index.json.sig" ] && [ -f "$here/allowed_signers" ]; then
   "$here/bin/fp-verify" no-such-prompt --base "$here/prompts" >/dev/null 2>&1 </dev/null
   check "fp-verify refuses a prompt absent from the manifest" 1 $?
 
-  tampered=$(mktemp -d 2>/dev/null || echo "/tmp/fp-tamper2-$$"); mkdir -p "$tampered/bin"
+  tampered=$(scratchdir); mkdir -p "$tampered/bin"
   cp "$here"/index.json "$here"/index.json.sig "$here"/allowed_signers "$tampered/"
   cp "$here"/bin/fp-verify "$here"/bin/fpa_roots.py "$tampered/bin/"
   python3 - "$tampered/index.json" <<'PY'
@@ -272,7 +281,7 @@ bash "$here/plugin/hooks/session-start.sh" >/dev/null 2>&1 </dev/null
 check "the session-start hook runs and reports context" 0 $?
 
 # --- integrity: the digest must cover bytes, not a normalization --------------
-crlf=$(mktemp -d 2>/dev/null || echo "/tmp/fp-crlf-$$"); mkdir -p "$crlf"
+crlf=$(scratchdir); mkdir -p "$crlf"
 python3 - "$here" "$crlf" "$prl" <<'PY'
 import pathlib, sys
 src = pathlib.Path(sys.argv[1]) / "prompts" / "pr-review" / f"{sys.argv[3]}.frompt.md"
@@ -301,7 +310,7 @@ check "fp-verify exits 2 when it cannot check, not 1" 2 $?
 # there -- base <dir>/prompts -- signed by a key this run makes, as frompt-mirror.
 # openws: a workspace that trusts what this checkout trusts and that key, and
 # keeps no register, so a catalog is checked on its own merits.
-mk=$(mktemp -d 2>/dev/null || echo "/tmp/fp-mk-$$"); mkdir -p "$mk"
+mk=$(scratchdir); mkdir -p "$mk"
 ssh-keygen -q -t ed25519 -N "" -C frompt-mirror -f "$mk/key" >/dev/null 2>&1
 mresign() { rm -f "$1/index.json.sig"; ssh-keygen -Y sign -f "${2:-$mk/key}" -n foreign-prompts "$1/index.json" >/dev/null 2>&1; }
 mset() { # mset <dir> <python statement on m>: edit a mirror's manifest, then re-sign it
@@ -311,11 +320,11 @@ open(sys.argv[1], "w").write(json.dumps(m, indent=2, sort_keys=True) + "\n")' "$
   mresign "$1"; }
 mirror() { mkdir -p "$1/prompts"; cp -R "$here"/prompts/. "$1/prompts/"
   cp "$here/index.json" "$1/index.json"; mset "$1" "m['base'] = '$1/prompts'"; }
-openws() { local d; d=$(mktemp -d 2>/dev/null || echo "/tmp/fp-ows-$$-$RANDOM"); mkdir -p "$d"
+openws() { local d; d=$(scratchdir); mkdir -p "$d"
   cp "$here/allowed_signers" "$d/"
   printf 'frompt-mirror namespaces="foreign-prompts" %s\n' "$(cut -d' ' -f1,2 "$mk/key.pub")" >> "$d/allowed_signers"
   printf '%s' "$d"; }
-pub=$(mktemp -d 2>/dev/null || echo "/tmp/fp-pub-$$"); mirror "$pub"
+pub=$(scratchdir); mirror "$pub"
 ows=$(openws)
 FPA_WORKSPACE="$ows" "$here/bin/fp-verify" repo-recon --from "$pub" >/dev/null 2>&1 </dev/null
 check "fp-verify --from fetches a publisher manifest and authorizes against it" 0 $?
@@ -325,8 +334,8 @@ check "fp-verify --from refuses a document the fetched manifest did not vouch fo
 rm -rf "$pub" "$ows"
 
 # --- freshness: a validly signed but older manifest is a replay --------------
-old=$(mktemp -d 2>/dev/null || echo "/tmp/fp-old-$$"); mirror "$old"
-kept=$(mktemp -d 2>/dev/null || echo "/tmp/fp-kept-$$"); cp "$old/index.json" "$old/index.json.sig" "$kept/"
+old=$(scratchdir); mirror "$old"
+kept=$(scratchdir); cp "$old/index.json" "$old/index.json.sig" "$kept/"
 ows=$(openws)
 FPA_WORKSPACE="$ows" "$here/bin/fp-verify" repo-recon --from "$old" >/dev/null 2>&1 </dev/null
 mset "$old" 'm["serial"] += 1'
@@ -363,7 +372,7 @@ fi
 # --- freshness is per catalog, not per client --------------------------------
 # Two catalogs, two serial lines. One global floor meant a brand new catalog
 # starting at 1 read as a rollback of an unrelated one already at 45.
-two=$(mktemp -d 2>/dev/null || echo "/tmp/fp-two-$$"); mirror "$two/a"; mirror "$two/b"
+two=$(scratchdir); mirror "$two/a"; mirror "$two/b"
 mset "$two/b" 'm["serial"] = 1'
 ows=$(openws)
 FPA_WORKSPACE="$ows" "$here/bin/fp-verify" repo-recon --from "$two/a" >/dev/null 2>&1 </dev/null
@@ -380,7 +389,7 @@ check "  and another catalog starting at serial 1 is not a rollback of it" 0 $?
 rm -rf "$two" "$ows"
 
 # --- expiry: the half of freshness that needs no memory ----------------------
-exp=$(mktemp -d 2>/dev/null || echo "/tmp/fp-exp-$$"); mirror "$exp"
+exp=$(scratchdir); mirror "$exp"
 ows=$(openws)
 mset "$exp" 'm["not_after"] = "2001-01-01T00:00:00Z"'
 FPA_WORKSPACE="$ows" "$here/bin/fp-verify" repo-recon --from "$exp" >/dev/null 2>&1 </dev/null
@@ -391,7 +400,7 @@ check "a manifest inside its validity window is accepted" 0 $?
 rm -rf "$exp" "$ows"
 
 # --- registration: the record that someone agreed once -----------------------
-reg=$(mktemp -d 2>/dev/null || echo "/tmp/fp-reg-$$"); mirror "$reg"
+reg=$(scratchdir); mirror "$reg"
 if [ -f "$here/fpa.registered" ]; then
   "$here/bin/fp-verify" repo-recon --from "$reg" >/dev/null 2>&1 </dev/null
   check "an unregistered catalog is refused once the workspace keeps a register" 1 $?
@@ -409,7 +418,7 @@ rm -rf "$reg"
 if [ -f "$here/.fpa/signing_key" ] && [ -f "$here/fpa.registered" ]; then
   cp "$here/allowed_signers" "$here/allowed_signers.selftest-bak"
   cp "$here/fpa.registered" "$here/fpa.registered.selftest-bak"
-  sp=$(mktemp -d 2>/dev/null || echo "/tmp/fp-sp-$$"); mkdir -p "$sp/prompts"
+  sp=$(scratchdir); mkdir -p "$sp/prompts"
   cp -R "$here"/prompts/. "$sp/prompts/"
   python3 -c 'import json, sys
 m = json.load(open(sys.argv[1])); m["base"] = sys.argv[3]
@@ -456,7 +465,7 @@ fi
 # the checkout's own index; then it read the publisher's JSON without checking
 # the signature, the registered key, expiry or context fitness. Two reviewers
 # found each in turn.
-rf=$(mktemp -d 2>/dev/null || echo "/tmp/fp-rf-$$"); mirror "$rf"
+rf=$(scratchdir); mirror "$rf"
 rw=$(openws); printf '# fpa.registered\n' > "$rw/fpa.registered"
 fp=$(ssh-keygen -lf "$mk/key.pub" | awk '{print $2}')
 
@@ -505,7 +514,7 @@ check "pin mode 'version' accepts the pinned version" 0 $?
 
 # The same signed bytes, served by another registered catalog: the pin names
 # where it was taken from, and that is not here.
-rf2=$(mktemp -d 2>/dev/null || echo "/tmp/fp-rf2-$$"); mirror "$rf2"
+rf2=$(scratchdir); mirror "$rf2"
 printf '%s %s version 2026-01-01 selftest\n' "$rf2" "$fp" >> "$rw/fpa.registered"
 out=$(FPA_WORKSPACE="$rw" "$here/bin/fp-resolve" "pr-review@$pinned" --from "$rf2" --record 2>&1); rc=$?
 [ $rc -eq 1 ] && printf '%s' "$out" | grep -q 'pinned from a different publisher'
@@ -538,7 +547,7 @@ check "every published version is a distinct document, and latest is the newest"
 "$here/bin/fp-docscheck" "$here" >/dev/null 2>&1
 check "repo docs: references resolve, links exist" 0 $?
 
-scratch=$(mktemp -d 2>/dev/null || echo "/tmp/fp-selftest-$$") && mkdir -p "$scratch"
+scratch=$(scratchdir) && mkdir -p "$scratch"
 cp "$here/FPA.md" "$scratch/FPA.md"
 printf '%s\n' 'See FPA.md §999 and §ZZ9.' '[dead](nope.md)' > "$scratch/rot.md"
 "$here/bin/fp-docscheck" "$scratch" >/dev/null 2>&1
@@ -548,7 +557,7 @@ rm -rf "$scratch"
 # --- fp-publish must refuse before it copies, not after -----------------------
 # It once compared and copied in the same loop, so the immutability refusal was
 # printed over a catalog it had already overwritten.
-pubscratch=$(mktemp -d 2>/dev/null || echo "/tmp/fp-pub-$$"); mkdir -p "$pubscratch/prompts/repo-recon"
+pubscratch=$(scratchdir); mkdir -p "$pubscratch/prompts/repo-recon"
 printf 'not the published bytes\n' > "$pubscratch/prompts/repo-recon/1.1.0.frompt.md"
 "$here/bin/fp-publish" "$pubscratch" >/dev/null 2>&1; rc=$?
 [ "$rc" -eq 1 ] && [ "$(cat "$pubscratch/prompts/repo-recon/1.1.0.frompt.md")" = "not the published bytes" ] \
@@ -558,7 +567,7 @@ rm -rf "$pubscratch"
 
 # --- fp-assay: data, never prose (FPA.md AT3) ---------------------------------
 if command -v skillspector >/dev/null 2>&1; then
-  assay=$(mktemp -d 2>/dev/null || echo "/tmp/fp-assay-$$")
+  assay=$(scratchdir)
   "$here/bin/fp-assay" "$here/examples/03-refuse/hostile-sample.frompt.md.txt" -o "$assay" >/dev/null 2>&1
   python3 - "$assay" <<'PYEOF'
 import glob, json, sys
@@ -577,7 +586,7 @@ else
 fi
 
 # --- fp-publish --only publishes what was named and nothing else ---------------
-onlycat=$(mktemp -d 2>/dev/null || echo "/tmp/fp-only-$$")
+onlycat=$(scratchdir)
 "$here/bin/fp-publish" "$onlycat" --only grill-me >/dev/null 2>&1
 [ -d "$onlycat/prompts/grill-me" ] && [ "$(ls "$onlycat/prompts" | wc -l | tr -d ' ')" = "1" ]
 check "fp-publish --only stages the named frompts and no others" 0 $?
@@ -586,8 +595,8 @@ rm -rf "$onlycat"
 # --- self-hosted catalogs: a catalog and a workspace are two different places ---
 # Every check here builds its own publishers with fresh keys, so none of them needs
 # this checkout's signing key, and none of them writes to this checkout.
-sh=$(mktemp -d 2>/dev/null || echo "/tmp/fp-sh-$$"); mkdir -p "$sh"
-reg_before=$(cat "$here/fpa.registered" "$here/allowed_signers" 2>/dev/null | shasum | cut -c1-12)
+sh=$(scratchdir); mkdir -p "$sh"
+reg_before=$(cat "$here/fpa.registered" "$here/allowed_signers" 2>/dev/null | digest | cut -c1-12)
 # mkcat <dir> <name> [identity] -- an initialized catalog with one registered-fit
 # frompt. A catalog's base is the address it is served from, and these are read
 # from their directories, so each is published at its own directory; it signs as
@@ -634,7 +643,7 @@ check "fp-register --key refuses a catalog that serves no key with that fingerpr
 "$here/bin/fp-register" "$sh/acme" --key "$(keyof "$sh/acme")" --pin version >/dev/null 2>&1 \
   && grep -q "^$sh/acme $(keyof "$sh/acme") version " "$sh/client/fpa.registered"
 check "fp-register --key trusts the catalog's published key only because its fingerprint matched" 0 $?
-reg_after=$(cat "$here/fpa.registered" "$here/allowed_signers" 2>/dev/null | shasum | cut -c1-12)
+reg_after=$(cat "$here/fpa.registered" "$here/allowed_signers" 2>/dev/null | digest | cut -c1-12)
 check "with FPA_WORKSPACE set, nothing is registered in the tool checkout" "$reg_before" "$reg_after"
 "$here/bin/fp-lock" --update hello --from "$sh/acme" >/dev/null 2>&1 \
   && "$here/bin/fp-resolve" hello --from "$sh/acme" --record 2>/dev/null | grep -q 'verified=pinned'
@@ -670,10 +679,10 @@ check "a second key under a principal the trust root already uses is refused" 1 
 # different key the client also trusts: registering records who actually signed.
 mkcat "$sh/mixed" https://mixed.example
 rm -f "$sh/mixed/index.json.sig"; ssh-keygen -Y sign -f "$sh/globex/.fpa/signing_key" -n foreign-prompts "$sh/mixed/index.json" >/dev/null 2>&1
-floors_before=$(shasum < "$sh/client/.fpa/manifest-serials.json")
+floors_before=$(digest < "$sh/client/.fpa/manifest-serials.json")
 "$here/bin/fp-register" "$sh/mixed" --key "$(keyof "$sh/mixed")" >/dev/null 2>&1
 check "fp-register refuses a catalog signed by a key other than the one it was given" 1 $?
-[ "$(shasum < "$sh/client/.fpa/manifest-serials.json")" = "$floors_before" ]
+[ "$(digest < "$sh/client/.fpa/manifest-serials.json")" = "$floors_before" ]
 check "a refused registration leaves the freshness floors as they were" 0 $?
 grep -qF "$(awk '{print $2}' "$sh/mixed/.fpa/signing_key.pub")" "$sh/client/allowed_signers"
 check "a refused registration leaves no key behind in the trust root" 1 $?
@@ -682,9 +691,9 @@ rc=$?; grep -qF "$(awk '{print $2}' "$sh/stray/.fpa/signing_key.pub")" "$sh/clie
 check "a catalog that fails verification is refused and its key removed again" "1 1" "$rc $?"
 
 # Every field of a registration is one word.
-regs=$(shasum < "$sh/client/fpa.registered")
+regs=$(digest < "$sh/client/fpa.registered")
 "$here/bin/fp-register" "$sh/acme" --key "$(keyof "$sh/acme")" --as "$(printf 'x\ny')" >/dev/null 2>&1
-rc=$?; [ "$(shasum < "$sh/client/fpa.registered")" = "$regs" ]
+rc=$?; [ "$(digest < "$sh/client/fpa.registered")" = "$regs" ]
 check "fp-register refuses a name with a line break in --as, and records nothing" "2 0" "$rc $?"
 USER="$(printf 'x\ny')" "$here/bin/fp-register" "$sh/acme" --key "$(keyof "$sh/acme")" >/dev/null 2>&1
 check "fp-register refuses a line break arriving through USER" 2 $?
@@ -801,11 +810,11 @@ check "the renew workflow pins actions by commit, signs only in its environment 
 # A key from outside a catalog signs only a catalog somebody named.
 (cd "$sh/acme" && FPA_SIGNING_KEY="$sh/acme/.fpa/signing_key" "$here/bin/fp-sign" </dev/null >/dev/null 2>&1)
 check "fp-sign with FPA_SIGNING_KEY will not sign the catalog it merely stands in" 2 $?
-gx_sig=$(shasum < "$sh/globex/index.json.sig")
+gx_sig=$(digest < "$sh/globex/index.json.sig")
 (cd "$sh/globex" && FPA_SIGNING_KEY="$sh/acme/.fpa/signing_key" "$here/bin/fp-sign" --catalog "$sh/acme" </dev/null >/dev/null 2>&1)
 rc=$?; ssh-keygen -Y verify -f "$sh/acme/allowed_signers" -I catalog.acme.example -n foreign-prompts \
   -s "$sh/acme/index.json.sig" < "$sh/acme/index.json" >/dev/null 2>&1
-v=$?; [ "$(shasum < "$sh/globex/index.json.sig")" = "$gx_sig" ]
+v=$?; [ "$(digest < "$sh/globex/index.json.sig")" = "$gx_sig" ]
 check "fp-sign --catalog signs the catalog it names, not the one it stands in" "0 0 0" "$rc $v $?"
 
 # resign <dir> <python statement on m> [key]: rewrite a catalog's manifest and sign it
@@ -1240,7 +1249,7 @@ rm -rf "$sh"
 # --- certificate authorities: trust the authority, not the key (M7b) ----------
 # The trust root names an authority, and publishers sign with keys it certified.
 # Every key is made for these checks; nothing is written to this checkout.
-ca=$(mktemp -d 2>/dev/null || echo "/tmp/fp-ca-$$"); mkdir -p "$ca/ws" "$ca/cat" "$ca/fresh"
+ca=$(scratchdir); mkdir -p "$ca/ws" "$ca/cat" "$ca/fresh"
 export FPA_WORKSPACE="$ca/ws"
 ssh-keygen -q -t ed25519 -N "" -C authority -f "$ca/authority" >/dev/null 2>&1
 printf '*@docs.example.org cert-authority,namespaces="foreign-prompts" %s\n' \
@@ -1344,6 +1353,47 @@ case "$out" in *Traceback*) rc=traceback;; esac
 [ "$rc" = 1 ] || [ "$rc" = 2 ]
 check "non-UTF-8 bytes after the armor are a refusal, not a traceback" 0 $?
 
+# These run in a copy of the workspace, so the floors they raise stay out of the
+# registration checks below.
+cp -R "$ca/ws" "$ca/ws6"; export FPA_WORKSPACE="$ca/ws6"
+# A certificate valid past year 9999, short of OpenSSH's "forever", is shown as a
+# number, after it has verified -- not a traceback.
+ssh-keygen -q -t ed25519 -N "" -C far -f "$ca/far" >/dev/null 2>&1
+ssh-keygen -q -s "$ca/authority" -I far -n team-a@docs.example.org -V -5m:0x4000000000 "$ca/far.pub" >/dev/null 2>&1
+casign 8 "$ca/far-cert.pub"; out=$("$here/bin/fp-verify" --from "$ca/cat" 2>&1 </dev/null); rc=$?
+case "$out" in *Traceback*) rc=traceback;; esac
+printf '%s' "$out" | grep -q 'seconds after 1970'
+check "a certificate valid past year 9999 verifies and its end is shown as a number" "0 0" "$rc $?"
+# A key id the output's encoding cannot show is replaced, not a traceback.
+ssh-keygen -q -t ed25519 -N "" -C wide -f "$ca/wide" >/dev/null 2>&1
+ssh-keygen -q -s "$ca/authority" -I "ключ-密钥" -n team-a@docs.example.org -V -5m:+1d "$ca/wide.pub" >/dev/null 2>&1
+casign 9 "$ca/wide-cert.pub"; out=$(PYTHONIOENCODING=latin-1 "$here/bin/fp-verify" --from "$ca/cat" 2>&1 </dev/null); rc=$?
+case "$out" in *Traceback*) rc=traceback;; esac
+check "a key id outside the output's encoding is replaced, not a traceback" 0 "$rc"
+# The certificate signer's name is checked before a floor is keyed on it; a stand-in
+# python3 that cannot produce it makes this a refusal, not an empty name.
+mkdir -p "$ca/nopy"
+printf '#!/bin/sh\ncase "$*" in *cert_identity*) exit 1 ;; esac\nexec %s "$@"\n' "$(command -v python3)" > "$ca/nopy/python3"
+chmod +x "$ca/nopy/python3"
+casign 10 "$ca/builder-cert.pub"; PATH="$ca/nopy:$PATH" "$here/bin/fp-verify" --from "$ca/cat" >/dev/null 2>&1 </dev/null
+check "a certificate signer that cannot be named is exit 2, never an empty floor key" 2 $?
+# Certificate or not comes from the signature's own bytes: a stand-in ssh-keygen
+# that words a certificate as a plain key changes nothing.
+mkdir -p "$ca/plainword"
+printf '#!/bin/bash
+case " $* " in *" -Y verify "*) out=$(%s "$@" 2>&1); rc=$?; printf "%%s\\n" "$out" | sed "s/-CERT key / key /"; exit $rc ;; esac
+exec %s "$@"
+' "$(command -v ssh-keygen)" "$(command -v ssh-keygen)" > "$ca/plainword/ssh-keygen"
+chmod +x "$ca/plainword/ssh-keygen"
+# A fresh workspace trusting only the authority: nothing else there refuses it.
+mkdir -p "$ca/pwfresh"; cp "$ca/ws/allowed_signers" "$ca/pwfresh/"
+casign 11 "$ca/builder-cert.pub"
+out=$(PATH="$ca/plainword:$PATH" FPA_WORKSPACE="$ca/pwfresh" "$here/bin/fp-verify" --from "$ca/cat" 2>/dev/null </dev/null); r1=$?
+printf '%s' "$out" | grep -q '^signed-with: certificate '; r2=$?
+PATH="$ca/plainword:$PATH" FPA_WORKSPACE="$ca/pwfresh" "$here/bin/fp-verify" --from "$ca/cat" --context registered >/dev/null 2>&1 </dev/null
+check "a certificate that ssh-keygen words as a plain key is still a certificate, and still refused for registered" "0 0 1" "$r1 $r2 $?"
+export FPA_WORKSPACE="$ca/ws"
+
 # Registering pins one key; an authority vouches for many principals (M7b).
 casign 7 "$ca/builder-cert.pub"; cp "$ca/ws/allowed_signers" "$ca/cat/allowed_signers"
 FPA_WORKSPACE="$ca/fresh" "$here/bin/fp-register" "$ca/cat" --key "$cafp" >/dev/null 2>&1 </dev/null
@@ -1362,14 +1412,16 @@ rc=$?; [ $rc -eq 1 ] && [ ! -e "$ca/ws/fpa.registered" ]
 check "fp-register refuses a catalog signed under a certificate, even with the authority trusted" 0 $?
 mkdir -p "$ca/fresh2"; cp "$ca/ws/allowed_signers" "$ca/fresh2/"
 printf 'other@docs.example.org %s\n' "$(cut -d' ' -f1,2 "$ca/rogue.pub")" > "$ca/rogue.signers"
-signers_before=$(shasum < "$ca/fresh2/allowed_signers")
+signers_before=$(digest < "$ca/fresh2/allowed_signers")
 FPA_WORKSPACE="$ca/fresh2" "$here/bin/fp-register" "$ca/cat" --trust "$ca/rogue.signers" >/dev/null 2>&1 </dev/null
-rc=$?; [ $rc -eq 1 ] && [ "$(shasum < "$ca/fresh2/allowed_signers")" = "$signers_before" ] \
+rc=$?; [ $rc -eq 1 ] && [ "$(digest < "$ca/fresh2/allowed_signers")" = "$signers_before" ] \
   && [ ! -e "$ca/fresh2/.fpa/manifest-serials.json" ]
 check "refusing a catalog signed under a certificate also takes back the keys and floors it added" 0 $?
-printf '%s %s latest 2026-01-01 selftest\n' "$ca/cat" "$cafp" > "$ca/ws/fpa.registered"
-"$here/bin/fp-verify" --from "$ca/cat" >/dev/null 2>&1 </dev/null
-check "a registered catalog signed under a certificate is refused (AC2b, M7b)" 1 $?
+builderfp=$(ssh-keygen -lf "$ca/builder.pub" | awk '{print $2}')
+printf '%s %s latest 2026-01-01 selftest\n' "$ca/cat" "$builderfp" > "$ca/ws/fpa.registered"
+out=$("$here/bin/fp-verify" --from "$ca/cat" 2>&1 </dev/null); rc=$?
+printf '%s' "$out" | grep -q 'registering an authority is reserved'
+check "a registered catalog signed under a certificate is refused, with the very key that signed it recorded (M7b)" "1 0" "$rc $?"
 rm -f "$ca/ws/fpa.registered"
 
 # fp-sign signs as a certificate only when one is named -- never one it finds
@@ -1388,21 +1440,38 @@ for unasked in unset empty; do
   r="$r$? $(plainsig "$ca/plain/index.json.sig") "
 done
 check "fp-sign uses a certificate only when named; beside the key or empty, it signs as the key" "0 plain 0 plain " "$r"
-signers_before=$(shasum < "$ca/cat/allowed_signers")
+signers_before=$(digest < "$ca/cat/allowed_signers")
 FPA_CATALOG="$ca/cat" FPA_SIGNING_KEY="$ca/builder" FPA_SIGNING_CERT="$ca/builder-cert.pub" "$here/bin/fp-sign" >/dev/null 2>&1 </dev/null \
   && ssh-keygen -Y verify -f "$ca/cat/allowed_signers" -I team-a@docs.example.org -n foreign-prompts \
        -s "$ca/cat/index.json.sig" < "$ca/cat/index.json" >/dev/null 2>&1 \
-  && [ "$(shasum < "$ca/cat/allowed_signers")" = "$signers_before" ]
+  && [ "$(digest < "$ca/cat/allowed_signers")" = "$signers_before" ]
 check "fp-sign signs with a named certificate and leaves the authority's trust root alone" 0 $?
 FPA_CATALOG="$ca/cat" FPA_SIGNING_KEY="$ca/outsider" FPA_SIGNING_CERT="$ca/outsider-cert.pub" "$here/bin/fp-sign" >/dev/null 2>&1 </dev/null
 rc=$?; [ -e "$ca/cat/index.json.sig" ]
 check "fp-sign refuses a certificate no authority accepts, and leaves no signature" "1 1" "$rc $?"
-casign 7 "$ca/builder-cert.pub"
+casign 7 "$ca/builder-cert.pub"; sig_before=$(digest < "$ca/cat/index.json.sig")
 FPA_CATALOG="$ca/cat" FPA_SIGNING_KEY="$ca/builder" FPA_SIGNING_CERT="$ca/second-cert.pub" "$here/bin/fp-sign" >/dev/null 2>&1 </dev/null
-rc=$?; [ -e "$ca/cat/index.json.sig" ]
-check "fp-sign refuses a certificate that does not certify its key, and leaves no signature" "1 1" "$rc $?"
+rc=$?; [ "$(digest < "$ca/cat/index.json.sig")" = "$sig_before" ]
+check "fp-sign refuses a certificate that does not certify its key before touching the signature" "2 0" "$rc $?"
+FPA_CATALOG="$ca/cat" FPA_SIGNING_KEY="$ca/builder" FPA_SIGNING_CERT="$ca/no-such-cert.pub" "$here/bin/fp-sign" >/dev/null 2>&1 </dev/null
+rc=$?; [ "$(digest < "$ca/cat/index.json.sig")" = "$sig_before" ]
+check "a mistyped FPA_SIGNING_CERT is exit 2 and leaves the existing signature" "2 0" "$rc $?"
+# fp-sign holds a certificate to fp-verify's rules: one principal, and an authority
+# with a cert-authority line -- a certificate listed as a plain key is not one.
+FPA_CATALOG="$ca/cat" FPA_SIGNING_KEY="$ca/multi" FPA_SIGNING_CERT="$ca/multi-cert.pub" "$here/bin/fp-sign" >/dev/null 2>&1 </dev/null
+r1=$?; rm -rf "$ca/pcat"; cp -R "$ca/cat" "$ca/pcat"; cp "$ca/pw/allowed_signers" "$ca/pcat/allowed_signers"
+FPA_CATALOG="$ca/pcat" FPA_SIGNING_KEY="$ca/builder" FPA_SIGNING_CERT="$ca/builder-cert.pub" "$here/bin/fp-sign" >/dev/null 2>&1 </dev/null
+r2=$?; [ "$(digest < "$ca/cat/index.json.sig")" = "$sig_before" ]
+check "fp-sign refuses what fp-verify refuses: several principals, an authority with no cert-authority line" "2 2 0" "$r1 $r2 $?"
+# The certificate may be kept anywhere; the key signs from where it is.
+mkdir -p "$ca/elsewhere"; cp "$ca/builder-cert.pub" "$ca/elsewhere/issued.pub"
+FPA_CATALOG="$ca/cat" FPA_SIGNING_KEY="$ca/builder" FPA_SIGNING_CERT="$ca/elsewhere/issued.pub" "$here/bin/fp-sign" >/dev/null 2>&1 </dev/null \
+  && "$here/bin/fp-verify" --from "$ca/cat" >/dev/null 2>&1 </dev/null
+check "fp-sign signs with a certificate kept in another directory than its key" 0 $?
 unset FPA_WORKSPACE
 rm -rf "$ca"
+grep -n '[$](mktemp -d' "$here/bin/fp-selftest" | grep -v 'suite_tmp' | grep -q .
+check "every scratch directory this suite makes is inside its own, which a killed run removes too" 1 $?
 
 "$here/examples/08-host-your-own-catalog/run.sh" >/dev/null 2>&1
 check "examples/08-host-your-own-catalog runs: fingerprint, pin, drift, a second publisher, a swapped key" 0 $?
