@@ -138,6 +138,7 @@ if [ -z "$signer" ]; then
   # one, so ask for its own principal: "expired" is not "modified".
   certp=$(python3 - "$tools/bin" index.json.sig <<'PY' 2>/dev/null
 import sys
+sys.stdout.reconfigure(errors="replace")
 sys.path.insert(0, sys.argv[1])
 import fpa_roots
 c = fpa_roots.certificate(fpa_roots.signature_key(open(sys.argv[2], "rb").read()))
@@ -172,11 +173,25 @@ sigfp=$(printf '%s\n' "$verified" | sed -n 's/.* key \(SHA256:[^ ]*\).*/\1/p' | 
 # ssh-keygen names only the certified key, so the certificate is read back out of
 # the signature itself.
 authority=""; floor_id="$signer"
-if printf '%s\n' "$verified" | grep -q -- '-CERT key '; then
+# Certificate or not is read from the key type inside the signature; ssh-keygen's
+# wording is a second, independent sign, and either one is enough.
+iscert=$(python3 - "$tools/bin" index.json.sig <<'PY' 2>/dev/null
+import sys
+sys.path.insert(0, sys.argv[1])
+import fpa_roots
+print("yes" if fpa_roots.signed_with_certificate(open(sys.argv[2], "rb").read()) else "no")
+PY
+) || { echo "fp-verify: cannot tell whether index.json.sig was made under a certificate -- failing closed" >&2; exit 2; }
+if printf '%s\n' "$verified" | grep -q -- '-CERT key '; then iscert=yes; fi
+if [ "$iscert" = yes ]; then
   # Read from the certificate's own bytes (bin/fpa_roots.py), never from
   # `ssh-keygen -L` text, which a key id or a principal can spell.
   certinfo=$(python3 - "$tools/bin" index.json.sig "$sigfp" "$signer" <<'PY'
 import datetime, sys
+# A key id or principal outside what the terminal's encoding can show is replaced,
+# never a traceback after the signature has verified.
+for stream in (sys.stdout, sys.stderr):
+    stream.reconfigure(errors="replace")
 sys.path.insert(0, sys.argv[1])
 import fpa_roots
 try:
@@ -198,8 +213,14 @@ if c["principals"] != [sys.argv[4]]:
           file=sys.stderr)
     sys.exit(1)
 def when(t):
-    return "forever" if t >= 2 ** 63 else datetime.datetime.fromtimestamp(
-        t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # OpenSSH's "forever" is the largest value; anything past year 9999 that is not
+    # it has no calendar date here, so it is shown as the number it is.
+    if t >= 2 ** 63:
+        return "forever"
+    try:
+        return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        return f"{t} seconds after 1970"
 print(c["authority"])
 print("".join(ch if ch.isprintable() and not ch.isspace() else "_" for ch in c["key_id"]) or "-")
 print(f"{when(c['valid_after'])} to {when(c['valid_before'])}")
@@ -209,20 +230,12 @@ PY
   [ -n "$authority" ] || { echo "fp-verify: signed with a certificate whose authority could not be read -- failing closed" >&2; exit 2; }
   # A certificate signature counts only through a cert-authority line for the
   # authority that signed it: a certificate listed as a plain key is not an authority.
-  python3 - "$tools/bin" allowed_signers "$authority" > authority_only <<'PY'
-import base64, binascii, sys
+  python3 - "$tools/bin" allowed_signers "$authority" > authority_only <<'PY' || { echo "fp-verify: cannot read the trust root's authority lines -- failing closed" >&2; exit 2; }
+import sys
 sys.path.insert(0, sys.argv[1])
 import fpa_roots
-for line in open(sys.argv[2]).read().splitlines():
-    e = fpa_roots.signers_entry(line)
-    if not e or "cert-authority" not in [name for name, _ in e[1]]:
-        continue
-    try:
-        fp = fpa_roots.ssh_fingerprint(base64.b64decode(e[3], validate=True))
-    except (binascii.Error, ValueError):
-        continue
-    if fp == sys.argv[3]:
-        print(line)
+for line in fpa_roots.authority_lines(open(sys.argv[2]).read(), sys.argv[3]):
+    print(line)
 PY
   if ! ssh-keygen -Y verify -f authority_only -I "$signer" -n foreign-prompts \
        -s index.json.sig < index.json >/dev/null 2>&1; then
@@ -237,12 +250,15 @@ PY
     exit 1
   fi
   # Kept per authority AND principal (M7b), in a form no plain principal can spell.
-  floor_id=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import fpa_roots; print(fpa_roots.cert_identity(sys.argv[2], sys.argv[3]))' "$tools/bin" "$authority" "$signer")
+  floor_id=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import fpa_roots; print(fpa_roots.cert_identity(sys.argv[2], sys.argv[3]))' "$tools/bin" "$authority" "$signer") \
+    && [ -n "$floor_id" ] || { echo "fp-verify: cannot name the certificate signer -- failing closed" >&2; exit 2; }
   echo "certificate: key id $(printf '%s\n' "$certinfo" | sed -n 2p), key $sigfp, valid $(printf '%s\n' "$certinfo" | sed -n 3p)"
   echo "  the signature stops verifying when the certificate does, whatever not_after says"
   echo "manifest verified: index.json signed by $signer via certificate from authority $authority"
+  echo "signed-with: certificate $authority"
 else
   echo "manifest verified: index.json signed by $signer $sigfp"
+  echo "signed-with: key $sigfp"
 fi
 
 # AC2b: the key that signed must be the key this workspace registered. A new key

@@ -524,6 +524,57 @@ def certificate_file(text):
     return certificate(blob)
 
 
+def authority_lines(text, authority):
+    """The cert-authority lines of a trust root for one authority (its fingerprint).
+    A certificate signature counts only through such a line: a certificate listed
+    as a plain key is not an authority (FPA.md M7b)."""
+    out = []
+    for line in text.splitlines():
+        e = signers_entry(line)
+        if not e or "cert-authority" not in [name.lower() for name, _ in e[1]]:
+            continue
+        try:
+            fp = ssh_fingerprint(base64.b64decode(e[3], validate=True))
+        except (binascii.Error, ValueError):
+            continue
+        if fp == authority:
+            out.append(line)
+    return out
+
+
+def signed_with_certificate(data):
+    """True when the key inside an armored SSH signature (bytes) is a certificate,
+    from the key type in the signature itself, never from how ssh-keygen words its
+    report. Text around the armor is tolerated here, as ssh-keygen tolerates it for a
+    plain key, so a certificate cannot pass for a plain key by carrying some."""
+    try:
+        return certificate_type(signature_key(data))
+    except ValueError:
+        pass
+    text = data.decode("ascii", "replace")
+    lines = [l.strip() for l in text.splitlines()]
+    if "-----BEGIN SSH SIGNATURE-----" not in lines:
+        return False
+    b = lines.index("-----BEGIN SSH SIGNATURE-----")
+    body = []
+    for l in lines[b + 1:]:
+        if l == "-----END SSH SIGNATURE-----":
+            break
+        body.append(l)
+    try:
+        blob = base64.b64decode("".join(body) + "==")
+        key, _ = _string(blob, 10)
+        return certificate_type(key)
+    except (binascii.Error, ValueError):
+        return False
+
+
+def certificate_type(key):
+    """True when a public key blob's type is an OpenSSH certificate type."""
+    ktype, _ = _string(key, 0)
+    return ktype.decode("ascii", "replace").endswith("-cert-v01@openssh.com")
+
+
 def cert_identity(authority, principal):
     """The signer a certificate signature counts as: its authority and its principal.
     The comma marks it: OpenSSH splits principals at commas, so no plain principal

@@ -465,15 +465,17 @@ def register(argv, entries, base, pin, who, trial):
 
     # The fingerprint of the key that signed THIS catalog's manifest, as fp-verify
     # found it -- not the first key in the local file, which is some other publisher's.
+    # fp-verify's `signed-with:` line is the one written for programs: the kind of
+    # signer and its fingerprint, nothing a person reads in between.
     fp = None
-    for line in proc.stdout.splitlines():
-        if line.startswith("manifest verified:") and " via certificate from authority " in line:
-            print(f"fp-register: {base} is signed under a certificate, not by a key.\n"
-                  + AUTHORITY_RESERVED, file=sys.stderr)
-            return 1
-        if line.startswith("manifest verified:"):
-            fp = line.split()[-1] if line.split()[-1].startswith("SHA256:") else None
-            break
+    signed = [line.split() for line in proc.stdout.splitlines() if line.startswith("signed-with:")]
+    if len(signed) == 1 and signed[0][1:2] == ["certificate"]:
+        print(f"fp-register: {base} is signed under a certificate, not by a key.\n"
+              + AUTHORITY_RESERVED, file=sys.stderr)
+        return 1
+    if len(signed) == 1 and len(signed[0]) == 3 and signed[0][1] == "key" \
+            and signed[0][2].startswith("SHA256:"):
+        fp = signed[0][2]
     if not fp:
         print("fp-register: fp-verify did not report the signing key's fingerprint", file=sys.stderr)
         return 1

@@ -14,7 +14,10 @@
 # FPA_SIGNING_CERT names a certificate for the signing key: the manifest is then
 # signed as that certificate, for clients that trust its authority (FPA.md M7b).
 # A certificate is used only when named -- never a <key>-cert.pub found beside the
-# key -- and it must certify that key. Unset or empty, the key signs as itself.
+# key -- and it may be kept anywhere. It must certify that key, name exactly one
+# principal, and come from an authority with a cert-authority line in the
+# catalog's allowed_signers, the rules fp-verify applies. Unset or empty, the key
+# signs as itself.
 #
 # It signs the catalog named by --catalog or FPA_CATALOG, else the one
 # bin/fpa_roots.py finds: the nearest directory upward holding
@@ -79,39 +82,63 @@ fi
 # distributes that line, not each publisher it certifies.
 cert="${FPA_SIGNING_CERT:-}"
 if [ -n "$cert" ]; then
-  # A refusal leaves no signature behind: an unverifiable index.json.sig is worse
-  # than none.
-  refuse() { rm -f index.json.sig; echo "fp-sign: $1" >&2; [ -z "${2:-}" ] || echo "  $2" >&2; exit 1; }
-  [ -f "$cert" ] || refuse "FPA_SIGNING_CERT names $cert, which does not exist"
-  [ -f "$key.pub" ] || refuse "no public key at $key.pub to match the certificate against"
-  certinfo=$(python3 - "$tools/bin" "$cert" "$key.pub" <<'PY'
+  # Everything given is checked before anything is touched: a certificate that
+  # cannot sign leaves the existing signature as it was, exit 2, as a missing key
+  # does. Only a run that has started signing removes the signature when it
+  # refuses -- an unverifiable index.json.sig is worse than none.
+  unusable() { echo "fp-sign: $1" >&2; [ -z "${2:-}" ] || echo "  $2" >&2; exit 2; }
+  [ -f "$cert" ] || unusable "FPA_SIGNING_CERT names $cert, which does not exist"
+  [ -f "$key.pub" ] || unusable "no public key at $key.pub to match the certificate against"
+  [ -f allowed_signers ] || unusable "no allowed_signers in $here to check the certificate against"
+  # The rules fp-verify applies (FPA.md M7b): the certificate certifies this key,
+  # names exactly one principal, and its authority has a cert-authority line here.
+  certinfo=$(python3 - "$tools/bin" "$cert" "$key.pub" allowed_signers <<'PY'
 import base64, sys
 sys.path.insert(0, sys.argv[1])
 import fpa_roots
 try:
     c = fpa_roots.certificate_file(open(sys.argv[2]).read())
     key = fpa_roots.ssh_fingerprint(base64.b64decode(open(sys.argv[3]).read().split()[1], validate=True))
+    lines = fpa_roots.authority_lines(open(sys.argv[4]).read(), c["authority"])
 except (ValueError, IndexError, OSError) as exc:
     print(f"cannot read: {exc}")
     sys.exit(1)
 if c["certified"] != key:
     print(f"certifies {c['certified']}, not the signing key {key}")
     sys.exit(1)
+if len(c["principals"]) != 1:
+    print(f"names {len(c['principals'])} principals; a certificate signs only when it names "
+          "exactly one (FPA.md M7b)")
+    sys.exit(1)
+if not lines:
+    print(f"was issued by {c['authority']}, and allowed_signers has no cert-authority line for "
+          "that authority")
+    sys.exit(1)
 print(c["authority"])
-print(",".join(c["principals"]))
+print(c["principals"][0])
+print("\n".join(lines))
 PY
-) || refuse "certificate $cert: $certinfo" "A certificate signs only for the key it certifies (FPA_SIGNING_KEY, else .fpa/signing_key)."
+) || unusable "certificate $cert $certinfo" "A certificate signs only for the key it certifies (FPA_SIGNING_KEY, else .fpa/signing_key), under one principal, for an authority this catalog names."
   authority=$(printf '%s\n' "$certinfo" | sed -n 1p)
+  principal=$(printf '%s\n' "$certinfo" | sed -n 2p)
+  # ssh-keygen takes the private key from beside the certificate it is given, so
+  # both are linked, under the names it expects, into a scratch directory: the
+  # certificate may live anywhere, and the key used is the one checked above.
+  abs() { case "$1" in /*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$PWD" "$1" ;; esac; }
+  tmproot=${TMPDIR:-/tmp}
+  pair=$(mktemp -d "${tmproot%/}/fp-sign.XXXXXXXX") || unusable "cannot make a scratch directory"
+  trap 'rm -rf "$pair"' EXIT
+  trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+  ln -s "$(abs "$key")" "$pair/key"; ln -s "$(abs "$cert")" "$pair/key-cert.pub"
+  printf '%s\n' "$certinfo" | sed -n '3,$p' > "$pair/authority_only"
+  refuse() { rm -f index.json.sig; echo "fp-sign: $1" >&2; [ -z "${2:-}" ] || echo "  $2" >&2; exit 1; }
   rm -f index.json.sig
-  # ssh-keygen signs with the private key beside the certificate, which the check
-  # above has shown is the key this run was given.
-  ssh-keygen -Y sign -f "$cert" -n foreign-prompts index.json >/dev/null 2>&1 \
+  ssh-keygen -Y sign -f "$pair/key-cert.pub" -n foreign-prompts index.json >/dev/null 2>&1 \
     || refuse "ssh-keygen could not sign index.json with certificate $cert"
-  principal=$(ssh-keygen -Y find-principals -s index.json.sig -f allowed_signers 2>/dev/null | head -1 || true)
-  if [ -z "$principal" ] || ! ssh-keygen -Y verify -f allowed_signers -I "$principal" -n foreign-prompts \
+  if ! ssh-keygen -Y verify -f "$pair/authority_only" -I "$principal" -n foreign-prompts \
        -s index.json.sig < index.json >/dev/null 2>&1; then
-    refuse "signed with certificate $cert, but no authority in allowed_signers accepts it" \
-      "(unknown authority, a principal outside its pattern, or an expired certificate). Add the authority's cert-authority line, or renew the certificate."
+    refuse "signed with certificate $cert, but the authority's line in allowed_signers does not accept it" \
+      "(a principal outside its pattern, or a certificate not valid now). Fix the line, or renew the certificate."
   fi
   echo "signed index.json -> index.json.sig with a certificate (verified)"
   echo "principal $principal, authority $authority"
