@@ -23,7 +23,15 @@ fp-register https://raw.githubusercontent.com/frompt-org/catalog/main \
 
 `--key` is the publisher's fingerprint, obtained from somewhere other than the catalog. The
 publisher's key is read from the catalog and trusted only if it matches it (FPA.md M7a). If you
-received the key itself, `--trust <file>` takes it instead. The registration line in
+received the key itself, `--trust <file>` takes it instead. Either way the key goes into the
+trust root under a name the workspace derives from the address you registered,
+`at:raw.githubusercontent.com/frompt-org/catalog/main` here, not under the name the catalog
+serves: any catalog can serve any name, so `fp-register` shows it as the catalog's claim and uses
+it for nothing. The `http` and `https` forms of one address share a name on purpose, so a
+different key for the other scheme is refused like any other new key at a registered address;
+a publisher that really rotates its key is unregistered and registered again, and keeps its name.
+`fp-register --check-names` lists every trust-root name and the addresses its key is registered
+at, and changes nothing. The registration line in
 `fpa.registered` records the catalog, the key's fingerprint, the pin mode, when, and who. That line
 is the consent.
 

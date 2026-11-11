@@ -160,8 +160,9 @@ gh:frompt-org/catalog@main                                    the GitHub API, yo
 $ fp-register gh:frompt-org/catalog@main --key SHA256:x4Z+wsX1wVrBt5SV/NWWgPfapXlpcmSk3rqZ36Y/rKY
 registered gh:frompt-org/catalog@main
   key SHA256:x4Z+wsX1wVrBt5SV/NWWgPfapXlpcmSk3rqZ36Y/rKY
+the catalog calls its key "frompt-catalog" -- its own claim, shown for information; this workspace trusts it as at:gh:frompt-org/catalog@main
 $ fp-verify repo-recon --from gh:frompt-org/catalog@main
-manifest verified: index.json signed by frompt-catalog SHA256:x4Z+wsX1wVrBt5SV/NWWgPfapXlpcmSk3rqZ36Y/rKY
+manifest verified: index.json signed by at:gh:frompt-org/catalog@main SHA256:x4Z+wsX1wVrBt5SV/NWWgPfapXlpcmSk3rqZ36Y/rKY
 authorized: repo-recon v1.1.0 digest 31c1785acb46 contexts [interactive, registered, managed] serial 8
 ```
 

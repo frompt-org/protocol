@@ -394,6 +394,88 @@ def signers_entry(line):
     return principals, options, keytype, key
 
 
+# --- names a workspace gives the keys it registers (FPA.md M7a) ------------------
+# A registration writes the trust-root line under a name derived from the address
+# the pilot registered, never under a name the catalog serves: a served name is a
+# claim any catalog can make, and the first registered under it would hold it.
+DERIVED_PREFIX = "at:"
+# The longest derived name written. ssh-keygen -Y verify accepts a principal of up
+# to 1022 characters (OpenSSH 9.6p1 and 10.2p1); the rest is margin.
+MAX_DERIVED_NAME = 512
+MAX_PRINCIPAL = 1022
+_KEEP = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~/:@+-")
+DERIVED = re.compile(r"at:[A-Za-z0-9._~/:@+%-]+")
+
+
+def name_text(address):
+    """The address a derived name spells, before escaping: trailing slashes and
+    the scheme dropped, the host in lower case, a default port dropped (by the
+    address's own scheme, before the scheme goes), a gh: repository in lower case
+    with its ref as given, a directory as its real path. The http and https forms
+    of one address give one text on purpose: one key per address, whichever scheme
+    a client fetched it by."""
+    s = address
+    while len(s) > 1 and s.endswith("/"):
+        s = s[:-1]
+    if s.startswith("gh:"):
+        repo, at, ref = s[len("gh:"):].partition("@")
+        if not (repo and at and ref):
+            raise ValueError("a gh: catalog is gh:owner/repo@ref")
+        return f"gh:{repo.lower()}@{ref}"
+    if s.lower().startswith(("http://", "https://")):
+        return normalize_base(s).split("://", 1)[1]
+    return os.path.realpath(s)
+
+
+def escape_name(text):
+    """Every byte outside A-Za-z0-9._~/:@+- as %XX (UTF-8, upper-case hex), so the
+    result is never a pattern, a list, a quoted or split field, a comment, or a
+    certificate identity (which always holds a comma)."""
+    out = []
+    for b in text.encode("utf-8", "surrogateescape"):
+        c = chr(b)
+        out.append(c if b < 128 and c in _KEEP else f"%{b:02X}")
+    return "".join(out)
+
+
+def unescape_name(name):
+    """The text a derived name spells (the inverse of escape_name, after the prefix)."""
+    body = name[len(DERIVED_PREFIX):]
+    raw, i = bytearray(), 0
+    while i < len(body):
+        if body[i] == "%":
+            raw.append(int(body[i + 1:i + 3], 16))
+            i += 3
+        else:
+            raw.append(ord(body[i]))
+            i += 1
+    return raw.decode("utf-8", "surrogateescape")
+
+
+def derived_name(address):
+    """The name this workspace gives the key it registers at an address (M7a)."""
+    return DERIVED_PREFIX + escape_name(name_text(address))
+
+
+def principal_key(principal):
+    """How two trust-root principals compare. A derived name compares exactly --
+    paths and refs differ by case for real -- and a served name, as written before
+    names were derived, without regard to case, as it always has. The two kinds
+    never compare equal."""
+    if principal.startswith(DERIVED_PREFIX):
+        return ("derived", principal)
+    return ("served", principal.lower())
+
+
+def printable_name(value):
+    """A name from a catalog, fit to print: shown only when it is one plain word of
+    printable ASCII; anything else -- a terminal control sequence, say -- is never
+    echoed."""
+    if isinstance(value, str) and re.fullmatch(r"[!-~]{1,200}", value):
+        return value
+    return "(a name this client does not print)"
+
+
 def flag_value(argv, flag, tool):
     """The value after `flag`, or None when the flag is absent. A flag given with
     no value is a usage error (exit 2), not a crash."""
