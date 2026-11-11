@@ -157,6 +157,7 @@ gh:frompt-org/catalog@main                                    the GitHub API, yo
 `gh:` is the one that matters for a private catalog. It fetches through the GitHub API with the caller's own credential and returns the blob, not a rendering of it — verified byte-identical to the raw file, which is what makes the digest still mean something:
 
 ```
+$ export FPA_WORKSPACE=$(mktemp -d)       # a workspace of its own, empty
 $ fp-register gh:frompt-org/catalog@main --key SHA256:x4Z+wsX1wVrBt5SV/NWWgPfapXlpcmSk3rqZ36Y/rKY
 registered gh:frompt-org/catalog@main
   key SHA256:x4Z+wsX1wVrBt5SV/NWWgPfapXlpcmSk3rqZ36Y/rKY
@@ -165,6 +166,10 @@ $ fp-verify repo-recon --from gh:frompt-org/catalog@main
 manifest verified: index.json signed by at:gh:frompt-org/catalog@main SHA256:x4Z+wsX1wVrBt5SV/NWWgPfapXlpcmSk3rqZ36Y/rKY
 authorized: repo-recon v1.1.0 digest 31c1785acb46 contexts [interactive, registered, managed] serial 8
 ```
+
+In a workspace whose trust root already holds that key -- this checkout's own does, as
+`frompt-catalog` -- `fp-register` keeps the name it has, and `fp-verify` says "signed by
+frompt-catalog".
 
 Signature, freshness and digest, against a repository nobody can read without permission. **Publishing is a decision about audience, not a prerequisite for the protocol working.**
 

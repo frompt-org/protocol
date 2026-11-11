@@ -21,13 +21,19 @@ fingerprint is the trust root; the fetched key is merely checked against it,
 which is what keeps this inside FPA.md M7.
 
 The key goes into the trust root under a name this workspace derives from the
-address you registered (FPA.md M7a): `at:` and the address without its scheme,
-default port or trailing slash, its host in lower case, a directory as its real
-path, every other character written %XX. The name the catalog serves is shown,
-as its own claim, and never used: any catalog can serve any name. The http and
-https forms of one address share a name on purpose, so a different key for the
-other scheme is refused like any other new key at a registered address. A key
-already in the trust root keeps the name it has.
+address you registered (FPA.md M7a): `at:` and, for an http(s) address, `//`, its
+host in lower case, a port other than the default and its path; for a gh: address
+the repository in lower case and its ref; for a directory its real path -- every
+other character written %XX. The name the catalog serves is shown, as its own
+claim, and not used. The http and https forms of one address share a name on
+purpose, so a different key for the other scheme is refused like any other new
+key at a registered address. A key keeps the name this workspace gave it: while it
+is in the trust root, and when it is registered again after an unregister, so the
+floors and bindings recorded under that name still apply.
+
+    fp-register --check-names lists every trust-root name, the addresses its key is
+    registered at and what kind of name it is, and changes nothing. Exit 1 when
+    something needs a look.
 
 Everything is recorded in the workspace (bin/fpa_roots.py): FPA_WORKSPACE, else
 this tool checkout. Point FPA_WORKSPACE at ~/.config/frompt for one record per
@@ -56,6 +62,13 @@ import signal
 import subprocess
 import sys
 import tempfile
+
+# Addresses, paths and names are read as UTF-8 whatever the locale says, so one
+# address always gives one name. The interpreter decides that as it starts, so a
+# run that did not start that way starts again, once, with the same arguments.
+if __name__ == "__main__" and not sys.flags.utf8_mode:
+    os.environ["PYTHONUTF8"] = "1"
+    os.execv(sys.executable, [sys.executable] + sys.argv)
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import fpa_roots  # noqa: E402
@@ -120,7 +133,7 @@ def publisher_line(line, src, name):
                          "registration takes one plain principal -- no list, pattern or quotes")
     extra = [n for n, v in options if not (n == "namespaces" and v == "foreign-prompts")]
     if extra:
-        raise ValueError(f"{src} gives the key for {principals} the option(s) "
+        raise ValueError(f"{src} gives the key for {fpa_roots.printable_name(principals)} the option(s) "
                          f"{', '.join(fpa_roots.printable_name(n) for n in extra)}; "
                          "a registration takes a key and nothing else")
     return principals, f'{name} namespaces="foreign-prompts" {keytype} {key}'
@@ -166,13 +179,18 @@ def load_lint():
     return mod
 
 
-def extend_trust(lines, local, entries):
+class TooLong(Exception):
+    """A derived name longer than this client writes."""
+
+
+def extend_trust(lines, local, entries, kept_names):
     """Add publisher keys to a trust root. A key already there keeps the name it has
-    (FPA.md M7a), so one publisher's key reached at two addresses is one signer. A
-    name is what a verification reports ("signed by X"), so two different keys may
-    not share one: the second is refused rather than silently skipped or added --
-    which is also what makes a new key at a registered address a refusal, never a
-    silent rotation."""
+    (FPA.md M7a), so one publisher's key reached at two addresses is one signer; a
+    key an unregister took out gets back the name it had (kept_names, by
+    fingerprint), unless another key holds it now. A name is what a verification
+    reports ("signed by X"), so two different keys may not share one: the second is
+    refused rather than silently skipped or added -- which is also what makes a new
+    key at a registered address a refusal, never a silent rotation."""
     names, keys = {}, {}
     if local.exists():
         for l in local.read_text().splitlines():
@@ -188,16 +206,26 @@ def extend_trust(lines, local, entries):
         principal, key = k
         if key in keys:
             continue
+        before = kept_names.get(fingerprint(key))
+        if before and fpa_roots.principal_key(before) not in names:
+            principal = before
+            line = f"{before} {line.split(None, 1)[1]}"
+        elif len(principal) > fpa_roots.MAX_DERIVED_NAME:
+            raise TooLong(principal)
         held = names.get(fpa_roots.principal_key(principal))
         if held:
             other = next(iter(held))
             ofp = fingerprint(other)
             where = sorted(b for b, e in entries.items() if e["fingerprint"] == ofp)
-            print(f"fp-register: the name {principal} already names the key {ofp} in the trust root"
-                  + (f" (registered for {', '.join(where)})" if where else "") + ".\n"
-                  "  One name names one key: a different key at a registered address is not taken "
-                  "as a rotation. Unregister that registration first, deliberately, if the "
-                  "publisher has rotated its key.", file=sys.stderr)
+            if where:
+                todo = (f"(registered for {', '.join(where)}). Unregister that first, deliberately, "
+                        "if the publisher has rotated its key.")
+            else:
+                todo = (f"and no registration names that key. Remove its line from "
+                        f"{WS / 'allowed_signers'} deliberately if it should go.")
+            print(f"fp-register: the name {principal} already names the key {ofp} in the trust root "
+                  + todo + "\n  One name names one key: a different key for it is not taken as a "
+                  "rotation.", file=sys.stderr)
             return None
         local.parent.mkdir(parents=True, exist_ok=True)
         with local.open("a") as f:
@@ -206,6 +234,14 @@ def extend_trust(lines, local, entries):
         keys[key] = principal
         added.append(f"{principal} {fingerprint(key)}")
     return added
+
+
+def same_name(address, name):
+    """True when an address derives this name."""
+    try:
+        return fpa_roots.derived_name(address) == name
+    except ValueError:
+        return False
 
 
 def trusted_as(fp):
@@ -309,14 +345,27 @@ class Trial:
                 for k, v in theirs.items():
                     mine.setdefault(k, v)
             # The key this registration trusts must be in the trust root it leaves
-            # behind: one already there may have been removed meanwhile.
-            kept = {fingerprint(k[1]) for k in map(key_of, have + new) if k}
-            if record["fingerprint"] not in kept:
+            # behind, under the name the trial verified it as: one already there may
+            # have been removed meanwhile, or come back under another name.
+            now_name = {fingerprint(k[1]): k[0] for k in map(key_of, have + new) if k}
+            if record["fingerprint"] not in now_name:
                 raise Refused(f"the key {record['fingerprint']} left the trust root meanwhile")
+            trial_name = {fingerprint(k[1]): k[0] for k in map(key_of, self._trust_lines()) if k}
+            if trial_name.get(record["fingerprint"]) != now_name[record["fingerprint"]]:
+                raise Refused(f"the key {record['fingerprint']} is trusted as "
+                              f"{now_name[record['fingerprint']]} now, not as "
+                              f"{trial_name.get(record['fingerprint'])} as when this registration "
+                              "began -- register again")
+            kept_names = fpa_roots.read_state(WS, "names")
+            in_use = {fpa_roots.principal_key(n) for n in now_name.values()}
+            left = {f: n for f, n in kept_names.items()
+                    if f not in now_name and fpa_roots.principal_key(n) not in in_use}
             entries[base] = record
             fpa_roots.write_state(WS, "floors", floors)
             fpa_roots.write_state(WS, "signers", signers)
             fpa_roots.write_state(WS, "addresses", addresses)
+            if left != kept_names:
+                fpa_roots.write_state(WS, "names", left)
             fpa_roots.write_text_atomic(FILE, render(entries))
             if new:
                 fpa_roots.write_text_atomic(local, "\n".join(have + new) + "\n")
@@ -329,18 +378,24 @@ class Refused(Exception):
 
 
 def drop_key(fp):
-    """Remove the trust-root lines for the key with this fingerprint."""
+    """Remove the trust-root lines for the key with this fingerprint, keeping the name
+    it had: registered again, the key gets it back, and with it the floors and
+    bindings recorded under that name."""
     local = WS / "allowed_signers"
     if not local.exists():
         return 0
-    keep, dropped = [], 0
+    keep, dropped, had = [], 0, None
     for line in local.read_text().splitlines():
         k = key_of(line)
         if k and fingerprint(k[1]) == fp:
             dropped += 1
+            had = had or k[0]
             continue
         keep.append(line)
     if dropped:
+        kept_names = fpa_roots.read_state(WS, "names")
+        kept_names[fp] = had
+        fpa_roots.write_state(WS, "names", kept_names)
         fpa_roots.write_text_atomic(local, "\n".join(keep) + ("\n" if keep else ""))
     return dropped
 
@@ -395,8 +450,10 @@ def main(argv):
                 fpa_roots.write_text_atomic(FILE, render(entries))
                 print(f"unregistered {base}\n  Nothing else revoked it, because nothing else agreed to it.")
                 # The key came in with the registration, so it leaves with it -- unless
-                # another registration still names it. A publisher that rotates its key is
-                # then unregistered and registered again, under the same principal.
+                # another registration still names it. Its name is kept: registered again,
+                # the key gets it back. A new key at the address the name came from takes
+                # that name too; at an address whose catalog is bound to another name, it
+                # is refused until that binding is cleared (FPA.md M6b).
                 if not any(e["fingerprint"] == gone["fingerprint"] for e in entries.values()):
                     if drop_key(gone["fingerprint"]):
                         print(f"  its key {gone['fingerprint']} is removed from the trust root")
@@ -428,11 +485,6 @@ def main(argv):
     except ValueError as exc:
         print(f"fp-register: {base}: {exc}", file=sys.stderr)
         return 2
-    if len(name) > fpa_roots.MAX_DERIVED_NAME:
-        print(f"fp-register: {base} would be named {len(name)} characters long in the trust root, "
-              f"longer than the {fpa_roots.MAX_DERIVED_NAME} this client writes. Serve or keep the "
-              "catalog at a shorter address.", file=sys.stderr)
-        return 2
 
     try:
         trial = Trial()
@@ -448,6 +500,11 @@ def main(argv):
     except Refused as exc:
         print(f"fp-register: {exc}. Nothing was registered.", file=sys.stderr)
         return 1
+    except TooLong:
+        print(f"fp-register: {base} would be named {len(name)} characters long in the trust root, "
+              f"longer than the {fpa_roots.MAX_DERIVED_NAME} this client writes. Serve or keep the "
+              "catalog at a shorter address.", file=sys.stderr)
+        return 2
     finally:
         trial.discard()
 
@@ -459,18 +516,37 @@ def register(argv, entries, base, name, pin, who, trial):
         print("fp-register: --key takes a fingerprint, SHA256:..., as ssh-keygen -l prints it",
               file=sys.stderr)
         return 2
-    # A new key at a registered address is refused here, before anything is read:
-    # it is never taken as a rotation.
-    was = entries.get(base)
-    if want and was and was["fingerprint"] != want:
-        print(f"fp-register: {base} was registered against key {was['fingerprint']}, and you gave "
-              f"{want}.\n  A publisher may have rotated a key, or someone may have swapped one. "
-              "Unregister first, deliberately, if this is expected.", file=sys.stderr)
-        return 1
-    if "--trust" in argv or want:
-        if "--trust" in argv:
-            src = fpa_roots.flag_value(argv, "--trust", "fp-register")
-            text = pathlib.Path(src).read_text()
+    # --trust brings the key itself: one key, which then must be the key that signs,
+    # exactly as a fingerprint given with --key.
+    trusted_text = None
+    if "--trust" in argv:
+        src = fpa_roots.flag_value(argv, "--trust", "fp-register")
+        trusted_text = pathlib.Path(src).read_text()
+        fps = {fingerprint(key_of(l)[1]) for l in trusted_text.splitlines() if key_of(l)}
+        if len(fps) != 1:
+            print(f"fp-register: {src} holds {len(fps)} keys; a registration trusts one. Give a "
+                  "file with the publisher's key alone, or its fingerprint with --key.",
+                  file=sys.stderr)
+            return 1
+        tfp = next(iter(fps))
+        if want and want != tfp:
+            print(f"fp-register: {src} holds the key {tfp}, not {want}. Do not register it.",
+                  file=sys.stderr)
+            return 1
+        want = tfp
+    # A new key for a registered address -- or for one that shares its name, as the
+    # http and https forms of an address do -- is refused here, before anything is
+    # read: it is never taken as a rotation.
+    for b, e in sorted(entries.items()):
+        if want and e["fingerprint"] != want and same_name(b, name):
+            print(f"fp-register: {b} is registered against key {e['fingerprint']}"
+                  + (f", and {base} shares its name {name}" if b != base else "")
+                  + f"; you gave {want}.\n  The key differs from the registered one. Unregister "
+                  "first, deliberately, if the publisher has rotated its key.", file=sys.stderr)
+            return 1
+    if trusted_text is not None or want:
+        if trusted_text is not None:
+            text = trusted_text
         else:
             src = f"{base}/allowed_signers"
             try:
@@ -502,7 +578,8 @@ def register(argv, entries, base, name, pin, who, trial):
         except ValueError as exc:
             print(f"fp-register: {exc}. Do not register it.", file=sys.stderr)
             return 1
-        if extend_trust([line for _, line in served], trial.trust, entries) is None:
+        if extend_trust([line for _, line in served], trial.trust, entries,
+                        fpa_roots.read_state(trial.dir, "names")) is None:
             return 1
         claims = [claimed for claimed, _ in served]
 
@@ -524,9 +601,10 @@ def register(argv, entries, base, name, pin, who, trial):
         raise
     proc = subprocess.CompletedProcess(child.args, child.returncode, out, err)
     if proc.returncode != 0:
+        # fp-verify's whole reason, remedy included: what to clear, and where.
+        why = "\n".join("  " + l for l in proc.stderr.strip().splitlines())
         print(f"fp-register: cannot verify {base} -- refusing to record consent to a catalog "
-              f"this workspace cannot check.\n  {proc.stderr.strip().splitlines()[0] if proc.stderr.strip() else ''}",
-              file=sys.stderr)
+              f"this workspace cannot check.\n{why}", file=sys.stderr)
         return 1
 
     # The fingerprint of the key that signed THIS catalog's manifest, as fp-verify
@@ -551,17 +629,23 @@ def register(argv, entries, base, name, pin, who, trial):
               "  Do not register it.", file=sys.stderr)
         return 1
 
-    was = entries.get(base)
-    if was and was["fingerprint"] != fp:
-        print(f"fp-register: {base} was registered against key {was['fingerprint']}, and now signs "
-              f"with {fp}.\n  A publisher may have rotated a key, or someone may have swapped one. "
-              "Unregister first, deliberately, if this is expected.", file=sys.stderr)
-        return 1
+    for b, e in sorted(entries.items()):
+        if e["fingerprint"] != fp and same_name(b, name):
+            print(f"fp-register: {b} is registered against key {e['fingerprint']}"
+                  + (f", and {base} shares its name {name}" if b != base else "")
+                  + f"; {base} now signs with {fp}.\n  The key differs from the registered one. "
+                  "Unregister first, deliberately, if the publisher has rotated its key.",
+                  file=sys.stderr)
+            return 1
 
     added = trial.commit(base, {"fingerprint": fp, "pin": pin,
                                 "when": datetime.datetime.now().strftime("%Y-%m-%d"), "who": who})
     if added:
         print(f"trust root {WS / 'allowed_signers'} extended:\n  " + "\n  ".join(added))
+        now = trusted_as(fp)
+        if now and now != name:
+            print(f"  under {now}, the name this key had before it was unregistered, so the floors "
+                  "and bindings recorded under it still apply")
     print(f"registered {base}\n  key {fp}\n  pin {pin}, by {who}")
     whose = "the trust file calls" if "--trust" in argv else "the catalog calls"
     for claimed in claims:
@@ -583,12 +667,14 @@ def register(argv, entries, base, name, pin, who, trial):
 def check_names(entries):
     """Read-only: every trust-root line, its key, the addresses registered with that
     key, and what kind of name it carries. Exit 1 when something needs a look: a
-    served name that reads as a host none of its key's addresses has, or a catalog
-    bound to a signer no trust-root line names."""
+    served name that reads as a host, for a key registered at http(s) addresses none
+    of which has that host; or a catalog bound to a signer that no trust-root line
+    names and that is not a name an unregister kept for its key."""
     from urllib.parse import urlsplit
     local = WS / "allowed_signers"
     lines = local.read_text().splitlines() if local.exists() else []
     _floors, signers, _addresses = fpa_roots.read_trust_state(WS)
+    kept_names = fpa_roots.read_state(WS, "names")
     by_fp = {}
     for b, e in entries.items():
         by_fp.setdefault(e["fingerprint"], []).append(b)
@@ -612,13 +698,15 @@ def check_names(entries):
                     mine.add(fpa_roots.derived_name(a))
                 except ValueError:
                     pass
-            kind = "derived" if principal in mine else "derived, from another address"
+            kind = ("derived, no registration" if not addrs else
+                    "derived" if principal in mine else "derived, from another address")
         elif not addrs:
             kind = "unregistered"
         else:
             kind = "served"
+            # Only an http(s) address has a host to compare a name with.
             hosts = {(urlsplit(a).hostname or "").lower() for a in addrs if "://" in a}
-            flag = bool(hostlike.fullmatch(principal)) and principal.lower() not in hosts
+            flag = bool(hosts) and bool(hostlike.fullmatch(principal)) and principal.lower() not in hosts
         print(f"{kind:<30} {fpa_roots.printable_name(principal)}  {fp}"
               + (f"  registered at {', '.join(addrs)}" if addrs else ""))
         if flag:
@@ -626,6 +714,10 @@ def check_names(entries):
             flagged += 1
     for b, signer in sorted(signers.items()):
         if signer.startswith("ca:") or signer in principals:
+            continue
+        if signer in kept_names.values():
+            print(f"{'binding, kept':<30} {b} -> {fpa_roots.printable_name(signer)}  the name an "
+                  "unregistered key had; registering that key again restores it")
             continue
         print(f"{'binding':<30} {b} -> {fpa_roots.printable_name(signer)}  no trust-root line names this signer")
         flagged += 1

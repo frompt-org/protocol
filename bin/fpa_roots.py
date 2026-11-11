@@ -269,7 +269,11 @@ def parse_lock(path):
 # and cannot be read is never taken for an empty one: that would be a workspace that
 # forgot what it had accepted, so every reader refuses, naming the file.
 STATE = {"floors": "manifest-serials.json", "signers": "catalog-signers.json",
-         "addresses": "catalog-addresses.json"}
+         "addresses": "catalog-addresses.json",
+         # The name each key had when an unregister took it out of the trust root,
+         # by fingerprint: a key registered again gets its name back, and with it
+         # the floors and bindings recorded under that name.
+         "names": "key-names.json"}
 
 
 class StateError(Exception):
@@ -396,8 +400,8 @@ def signers_entry(line):
 
 # --- names a workspace gives the keys it registers (FPA.md M7a) ------------------
 # A registration writes the trust-root line under a name derived from the address
-# the pilot registered, never under a name the catalog serves: a served name is a
-# claim any catalog can make, and the first registered under it would hold it.
+# the pilot registered, never under a name the catalog serves. The served name is
+# not used.
 DERIVED_PREFIX = "at:"
 # The longest derived name written. ssh-keygen -Y verify accepts a principal of up
 # to 1022 characters (OpenSSH 9.6p1 and 10.2p1); the rest is margin.
@@ -407,13 +411,37 @@ _KEEP = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012345678
 DERIVED = re.compile(r"at:[A-Za-z0-9._~/:@+%-]+")
 
 
+def _host(host):
+    """One spelling for an IP literal host: an IPv6 address compressed, an IPv4
+    address as four decimal numbers. A host that is all digits and dots but not
+    four decimal numbers (127.1, say) is refused: resolvers read it as an address
+    in more than one way."""
+    import ipaddress
+    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if ":" in bare:
+        try:
+            return f"[{ipaddress.IPv6Address(bare).compressed}]"
+        except ValueError:
+            raise ValueError(f"{host} is not an IPv6 address") from None
+    if re.fullmatch(r"[0-9.]+|0[xX][0-9A-Fa-f.xX]*", bare):
+        try:
+            return str(ipaddress.IPv4Address(bare))
+        except ValueError:
+            raise ValueError(f"{host}: write an IPv4 address as four decimal numbers") from None
+    return host
+
+
 def name_text(address):
-    """The address a derived name spells, before escaping: trailing slashes and
-    the scheme dropped, the host in lower case, a default port dropped (by the
-    address's own scheme, before the scheme goes), a gh: repository in lower case
-    with its ref as given, a directory as its real path. The http and https forms
-    of one address give one text on purpose: one key per address, whichever scheme
-    a client fetched it by."""
+    """The address a derived name spells, before escaping. Each kind of address
+    has its own form, and no two kinds can spell the same text:
+      http(s)    `//` and the host in lower case (an IP literal in one spelling),
+                 a port other than the scheme's default, and the path -- the
+                 scheme dropped, so the http and https forms of one address give
+                 one text, on purpose: one key per address, whichever scheme a
+                 client fetched it by;
+      gh:        `gh:` and the repository in lower case, `@` and the ref as given;
+      directory  its real path, which begins with one `/`.
+    Trailing slashes are dropped."""
     s = address
     while len(s) > 1 and s.endswith("/"):
         s = s[:-1]
@@ -423,8 +451,18 @@ def name_text(address):
             raise ValueError("a gh: catalog is gh:owner/repo@ref")
         return f"gh:{repo.lower()}@{ref}"
     if s.lower().startswith(("http://", "https://")):
-        return normalize_base(s).split("://", 1)[1]
-    return os.path.realpath(s)
+        raw = urlsplit(s)
+        n = urlsplit(normalize_base(s))
+        if "@" in raw.netloc or raw.query or raw.fragment or s.endswith(("?", "#")):
+            raise ValueError("a catalog address has no user, query or fragment")
+        host = _host(n.hostname or "")
+        if not host:
+            raise ValueError("an http(s) address needs a host")
+        port = f":{n.port}" if n.port is not None else ""
+        return f"//{host}{port}{n.path}"
+    real = os.path.realpath(s)
+    # POSIX lets a path begin with exactly two slashes; it is the root either way.
+    return "/" + real.lstrip("/")
 
 
 def escape_name(text):
@@ -469,8 +507,7 @@ def principal_key(principal):
 
 def printable_name(value):
     """A name from a catalog, fit to print: shown only when it is one plain word of
-    printable ASCII; anything else -- a terminal control sequence, say -- is never
-    echoed."""
+    printable ASCII of at most 200 characters; anything else is never echoed."""
     if isinstance(value, str) and re.fullmatch(r"[!-~]{1,200}", value):
         return value
     return "(a name this client does not print)"

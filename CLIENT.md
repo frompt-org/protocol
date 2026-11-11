@@ -70,9 +70,9 @@ to a publisher once.
 - **MUST** obtain a publisher's key out of band (§M7): as a key, or as a fingerprint that the key
   the catalog serves must match before it is trusted (§M7a).
 - **MUST** write a registered key into its trust root under a name it derives from the address
-  it registered, never the name the catalog serves; keep the name a key already has; and refuse
-  a different key for a name in use, the `http` and `https` forms of one address being one
-  name (§M7a).
+  it registered, never the name the catalog serves; keep the name a key has, also when it is
+  registered again after an unregister; and refuse a different key for a name in use, the
+  `http` and `https` forms of one address being one name (§M7a).
 - **MUST** refuse to resolve bytes that appear in no manifest, with a non-zero exit. Printing a
   document and returning success is how unindexed text becomes an adoption.
 - **MUST NOT** apply a pin or a registration to a prompt whose `contexts` excludes
