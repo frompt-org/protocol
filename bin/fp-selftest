@@ -1489,6 +1489,8 @@ case "$out" in *"$esc"*) r="${r}echoed";; *) r="${r}clean";; esac
 check "a served name or option holding terminal control characters is refused and never echoed, nor by --check-names" \
   "1 1 clean" "$r"
 
+# remedy_file <output>: the binding file a refusal tells the pilot to edit, as named
+remedy_file() { printf '%s\n' "$1" | sed -n 's/.*entry from \(\/.*catalog-signers\.json\)$/\1/p' | head -1; }
 # A key registered again after an unregister gets back the name it had, so the
 # floors and bindings recorded under that name still apply -- a name from before
 # names were derived included. Where the name was not kept (an unregister by an
@@ -1508,7 +1510,7 @@ resign "$sh/lgu" 'm["serial"] = 4'
 FPA_WORKSPACE="$lgu" "$here/bin/fp-verify" --from "$sh/lgu" >/dev/null 2>&1 </dev/null; r6=$?
 resign "$sh/lgu" 'm["serial"] = 6'
 out=$(FPA_WORKSPACE="$lgu-older" "$here/bin/fp-register" "$sh/lgu" --key "$(keyof "$sh/lgu")" 2>&1 </dev/null); r7=$?
-printf '%s' "$out" | grep -qF "$(cd "$lgu-older" && pwd -P)/.fpa/catalog-signers.json"
+f=$(remedy_file "$out"); [ "$f" = "$(cd "$lgu-older" && pwd -P)/.fpa/catalog-signers.json" ] && [ -f "$f" ]
 check "registered again after an unregister, a key gets its name back and its floor holds; without the kept name, the refusal says what to clear" \
   "0 0 0 0 0 1 1 0" "$r1 $r2 $r3 $r4 $r5 $r6 $r7 $?"
 # One key at two addresses, both unregistered: registered again at either -- both
@@ -1531,7 +1533,7 @@ for c in ka kb; do
   resign "$sh/$c" 'm["serial"] = 9' "$sh/k2key"
 done
 out=$(FPA_WORKSPACE="$kw" "$here/bin/fp-register" "$sh/kb" --key "$k2fp" 2>&1 </dev/null); r3=$?
-printf '%s' "$out" | grep -qF "$(cd "$kw" && pwd -P)/.fpa/catalog-signers.json"; r4=$?
+f=$(remedy_file "$out"); [ "$f" = "$(cd "$kw" && pwd -P)/.fpa/catalog-signers.json" ] && [ -f "$f" ]; r4=$?
 FPA_WORKSPACE="$kw" "$here/bin/fp-register" "$sh/ka" --key "$k2fp" >/dev/null 2>&1 </dev/null; r5=$?
 check "a key registered again at an address bound to its name gets it back; a new key is refused where that name is bound, and takes it where it came from" \
   "0 0 1 0 0" "$r1 $r2 $r3 $r4 $r5"
@@ -1621,7 +1623,10 @@ open(p, "w").write(json.dumps(d))' "$kow/.fpa/key-names.json"
 out=$(FPA_WORKSPACE="$kow" "$here/bin/fp-register" "$sh/ko" --key "$(keyof "$sh/ko")" 2>&1 </dev/null); r3=$?
 case "$out" in *Traceback*) r3=traceback;; esac
 grep -q '^at:/added ' "$kow/allowed_signers" 2>/dev/null; r4=$?
+printf '{"version": true, "keys": {}}\n' > "$kow/.fpa/key-names.json"
+FPA_WORKSPACE="$kow" "$here/bin/fp-register" --check-names >/dev/null 2>&1 </dev/null; r5=$?
 printf '{"hello": "world"}\n' > "$kow/.fpa/key-names.json"
+FPA_WORKSPACE="$kow" "$here/bin/fp-register" --check-names >/dev/null 2>&1 </dev/null; [ "$r5" = 2 ]
 FPA_WORKSPACE="$kow" "$here/bin/fp-register" --check-names >/dev/null 2>&1 </dev/null
 check "a kept line comes back with its options; a kept value that is not one plain line, or a file not in its form, is refused" \
   "0 0 1 1 2" "$r1 $r2 $r3 $r4 $?"
@@ -1643,6 +1648,23 @@ else
 fi
 check "an unregister with a state file it cannot read changes nothing; an unreadable one is a refusal, not a traceback" \
   "2 0 0 1" "$r1 $r2 $r3 $r4"
+if [ "$(id -u)" -ne 0 ]; then
+  printf '{"version": 1, "keys": {}}\n' > "$kuw/.fpa/key-names.json"; chmod 500 "$kuw/.fpa"
+  out=$(FPA_WORKSPACE="$kuw" "$here/bin/fp-unregister" "$sh/ku" 2>&1 </dev/null); r1=$?
+  chmod 700 "$kuw/.fpa"
+  case "$out" in *Traceback*) r1=traceback;; esac
+  grep -q "^$sh/ku " "$kuw/fpa.registered"; r2=$?
+  grep -qF "$(dname "$sh/ku") " "$kuw/allowed_signers"
+  check "an unregister that cannot write its state says so and leaves the key registered and trusted" "2 0 0" "$r1 $r2 $?"
+else
+  echo "skip -- running as root, so a closed .fpa is open; that check needs another user"
+fi
+mkcat "$sh/kp" https://kp.example; kpw="$sh/kpw"; mkdir -p "$kpw"
+printf '*@kp.example namespaces="foreign-prompts" %s\n' "$(cut -d' ' -f1,2 "$sh/kp/.fpa/signing_key.pub")" > "$kpw/allowed_signers"
+printf '%s %s latest 2026-01-01 selftest\n' "$sh/kp" "$(keyof "$sh/kp")" > "$kpw/fpa.registered"
+out=$(FPA_WORKSPACE="$kpw" "$here/bin/fp-unregister" "$sh/kp" 2>&1 </dev/null); r1=$?
+printf '%s' "$out" | grep -q 'its line is not kept'
+check "an unregister says when it keeps no line for its key" "0 0" "$r1 $?"
 # --trust refuses a key it cannot read.
 printf 'x ssh-ed25519 AAAAnotakey\n' > "$sh/td-bad.signers"
 out=$(FPA_WORKSPACE="$tdw" "$here/bin/fp-register" "$sh/td2" --trust "$sh/td-bad.signers" 2>&1 </dev/null); r1=$?
@@ -1673,16 +1695,26 @@ else
 fi
 python3 -X importtime "$here/bin/fp-register" --list 2>&1 >/dev/null </dev/null | grep -q 'fpa_roots'
 check "fp-register runs in UTF-8 mode under any locale, and keeps the interpreter's flags when it does" "0 0" "$r1 $?"
-# Paths with a space or a character outside ASCII: named, and refused as catalog
-# addresses with a message, not a traceback.
-r=""
-for t in "$sh/with space" "$sh/caf$(printf '\303\251')"; do
-  n=$(dname "$t"); printf '%s' "$n" | grep -Eq '^at:[A-Za-z0-9._~/:@+%-]+$' && r="${r}named " || r="${r}bad "
-  mkdir -p "$t"
-  out=$(FPA_WORKSPACE="$sh/spaw" "$here/bin/fp-register" "$t" --key SHA256:0000000000000000000000000000000000000000000 2>&1 </dev/null); rc=$?
-  case "$out" in *Traceback*) rc=traceback;; esac; r="$r$rc "
-done
-check "a path with a space or a character outside ASCII is named, and refused as an address without a traceback" "named 2 named 2 " "$r"
+# Paths with a space or a character outside ASCII. A space is not an address. A
+# catalog whose base is a path outside ASCII is refused by the base rule, with a
+# message and nothing written; the same directory reached through a plainly named
+# link registers under its escaped name, and so does the path outside ASCII, as
+# the same catalog and key.
+nonascii="$sh/caf$(printf '\303\251')-cat"
+out=$(FPA_WORKSPACE="$sh/spaw" "$here/bin/fp-register" "$sh/with space" --key SHA256:0000000000000000000000000000000000000000000 2>&1 </dev/null); r1=$?
+case "$out" in *Traceback*) r1=traceback;; esac
+mkcat "$nonascii" https://nonascii.example
+spw2="$sh/spaw2"; mkdir -p "$spw2"
+out=$(FPA_WORKSPACE="$spw2" "$here/bin/fp-register" "$nonascii" --key "$(keyof "$nonascii")" 2>&1 </dev/null); r2=$?
+case "$out" in *Traceback*) r2=traceback;; esac
+[ -e "$spw2/allowed_signers" ] || [ -e "$spw2/fpa.registered" ]; r3=$?
+mkdir -p "$sh/caf$(printf '\303\251')-real"; ln -s "caf$(printf '\303\251')-real" "$sh/plain-link"
+mkcat "$sh/plain-link" https://linked.example; spw3="$sh/spaw3"; mkdir -p "$spw3"
+FPA_WORKSPACE="$spw3" "$here/bin/fp-register" "$sh/plain-link" --key "$(keyof "$sh/plain-link")" >/dev/null 2>&1 </dev/null; r4=$?
+grep -q '^at:/[^ ]*%C3%A9-real ' "$spw3/allowed_signers"; r5=$?
+FPA_WORKSPACE="$spw3" "$here/bin/fp-register" "$sh/caf$(printf '\303\251')-real" --key "$(keyof "$sh/plain-link")" >/dev/null 2>&1 </dev/null; r6=$?
+check "a space is not an address; a base outside ASCII is refused, and the directory through a plain link registers under its escaped name" \
+  "2 1 1 0 0 0 $(grep -c . "$spw3/allowed_signers")" "$r1 $r2 $r3 $r4 $r5 $r6 1"
 
 # The length limit applies to a name being written: a key already trusted at a long
 # address is registered again without one. A principal is measured in bytes.
@@ -2024,6 +2056,25 @@ FPA_SIGNING_KEY="$ca/kg/.fpa" "$here/bin/fp-sign" --keygen --catalog "$ca/kg" >/
 [ -e "$ca/kg/keys" ] || [ -e "$ca/kg/.fpa" ]
 check "--keygen refuses a key path into the catalog through a link, a link and .., a link as the key, or .fpa itself" \
   "2 2 2 2 1" "$r1 $r2 $r3 $r4 $?"
+# A .fpa that is a link is not the ignored folder: pointing into the catalog it is
+# refused, the default key included; pointing outside it, the key goes there.
+r=""
+for target in keys .; do
+  rm -rf "$ca/kl"; cp -R "$ca/cat" "$ca/kl"; rm -rf "$ca/kl/.fpa"; mkdir -p "$ca/kl/keys"; ln -s "$target" "$ca/kl/.fpa"
+  FPA_SIGNING_KEY="$ca/kl/.fpa/new" "$here/bin/fp-sign" --keygen --catalog "$ca/kl" >/dev/null 2>&1 </dev/null; a=$?
+  "$here/bin/fp-sign" --keygen --catalog "$ca/kl" >/dev/null 2>&1 </dev/null; b=$?
+  [ -e "$ca/kl/keys/new" ] || [ -e "$ca/kl/new" ] || [ -e "$ca/kl/keys/signing_key" ] || [ -e "$ca/kl/signing_key" ]
+  r="$r$a $b $? "
+done
+rm -rf "$ca/kl" "$ca/kl-out"; cp -R "$ca/cat" "$ca/kl"; rm -rf "$ca/kl/.fpa"; mkdir -p "$ca/kl-out"; ln -s "$ca/kl-out" "$ca/kl/.fpa"
+"$here/bin/fp-sign" --keygen --catalog "$ca/kl" >/dev/null 2>&1 </dev/null; a=$?
+[ -f "$ca/kl-out/signing_key" ]
+r="$r$a $?"
+check "a .fpa linked into the catalog is refused for --keygen; one linked outside it takes the key" "2 2 1 2 2 1 0 0" "$r"
+ln -s "$ca/loop-b" "$ca/loop-a"; ln -s "$ca/loop-a" "$ca/loop-b"
+out=$(FPA_SIGNING_KEY="$ca/loop-a" "$here/bin/fp-sign" --keygen --catalog "$ca/cat" 2>&1 </dev/null); rc=$?
+case "$out" in *Traceback*) rc=traceback;; esac
+check "--keygen with a key path that is a link loop is a refusal, not a traceback" 2 "$rc"
 # The signature is checked against index.json and staged before allowed_signers
 # is written: index.json changing while it is signed, under a new identity, leaves
 # the signature and allowed_signers as they were.
