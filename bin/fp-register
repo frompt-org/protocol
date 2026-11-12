@@ -465,9 +465,10 @@ def main(argv):
                 # gets it back. A new key at the address the name came from takes that
                 # name; at an address whose catalog is bound to another name, it is
                 # refused until that binding is cleared (FPA.md M6b).
-                # Written in this order -- the kept line, the registration, the trust
-                # root -- so a write that fails leaves the key trusted and registered, or
-                # registered and kept, never trusted without a registration.
+                # Written in this order -- the kept line, the trust root, the
+                # registration -- so a write that fails leaves the key trusted and
+                # registered, or registered and kept, never trusted without a
+                # registration.
                 fp = gone["fingerprint"]
                 keep, had, dropped = (None, None, 0)
                 if not any(e["fingerprint"] == fp for e in entries.values()):
@@ -475,10 +476,11 @@ def main(argv):
                 kept = bool(dropped) and fpa_roots.kept_line_ok(had)
                 if kept:
                     fpa_roots.write_names(WS, dict(kept_lines, **{fp: had}))
+                if dropped:
+                    fpa_roots.write_text_atomic(WS / "allowed_signers", "\n".join(keep) + ("\n" if keep else ""))
                 fpa_roots.write_text_atomic(FILE, render(entries))
                 print(f"unregistered {base}\n  Nothing else revoked it, because nothing else agreed to it.")
                 if dropped:
-                    fpa_roots.write_text_atomic(WS / "allowed_signers", "\n".join(keep) + ("\n" if keep else ""))
                     print(f"  its key {fp} is removed from the trust root")
                     if not kept:
                         print("  its line is not kept (it is not one plain name and a key): registered again,\n"

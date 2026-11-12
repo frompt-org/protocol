@@ -1625,11 +1625,12 @@ case "$out" in *Traceback*) r3=traceback;; esac
 grep -q '^at:/added ' "$kow/allowed_signers" 2>/dev/null; r4=$?
 printf '{"version": true, "keys": {}}\n' > "$kow/.fpa/key-names.json"
 FPA_WORKSPACE="$kow" "$here/bin/fp-register" --check-names >/dev/null 2>&1 </dev/null; r5=$?
+printf '{"version": 1.0, "keys": {}}\n' > "$kow/.fpa/key-names.json"
+FPA_WORKSPACE="$kow" "$here/bin/fp-register" --check-names >/dev/null 2>&1 </dev/null; r6=$?
 printf '{"hello": "world"}\n' > "$kow/.fpa/key-names.json"
-FPA_WORKSPACE="$kow" "$here/bin/fp-register" --check-names >/dev/null 2>&1 </dev/null; [ "$r5" = 2 ]
-FPA_WORKSPACE="$kow" "$here/bin/fp-register" --check-names >/dev/null 2>&1 </dev/null
-check "a kept line comes back with its options; a kept value that is not one plain line, or a file not in its form, is refused" \
-  "0 0 1 1 2" "$r1 $r2 $r3 $r4 $?"
+FPA_WORKSPACE="$kow" "$here/bin/fp-register" --check-names >/dev/null 2>&1 </dev/null; r7=$?
+check "a kept line comes back with its options; a kept value that is not one plain line, a version that is not the integer 1, or a file not in its form, is refused" \
+  "0 0 1 1 2 2 2" "$r1 $r2 $r3 $r4 $r5 $r6 $r7"
 # An unregister reads every state file before it changes anything.
 mkcat "$sh/ku" https://ku.example; kuw="$sh/kuw"; mkdir -p "$kuw"
 FPA_WORKSPACE="$kuw" "$here/bin/fp-register" "$sh/ku" --key "$(keyof "$sh/ku")" >/dev/null 2>&1 </dev/null
@@ -1658,6 +1659,21 @@ if [ "$(id -u)" -ne 0 ]; then
   check "an unregister that cannot write its state says so and leaves the key registered and trusted" "2 0 0" "$r1 $r2 $?"
 else
   echo "skip -- running as root, so a closed .fpa is open; that check needs another user"
+fi
+# An unregister whose trust root cannot be replaced leaves the registration too: the
+# trust root is written before the registration.
+if command -v chflags >/dev/null 2>&1 || { [ "$(id -u)" -eq 0 ] && command -v chattr >/dev/null 2>&1; }; then
+  mkcat "$sh/kt" https://kt.example; ktw="$sh/ktw"; mkdir -p "$ktw"
+  FPA_WORKSPACE="$ktw" "$here/bin/fp-register" "$sh/kt" --key "$(keyof "$sh/kt")" >/dev/null 2>&1 </dev/null
+  if command -v chflags >/dev/null 2>&1; then chflags uchg "$ktw/allowed_signers"; else chattr +i "$ktw/allowed_signers"; fi
+  out=$(FPA_WORKSPACE="$ktw" "$here/bin/fp-unregister" "$sh/kt" 2>&1 </dev/null); r1=$?
+  if command -v chflags >/dev/null 2>&1; then chflags nouchg "$ktw/allowed_signers"; else chattr -i "$ktw/allowed_signers"; fi
+  case "$out" in *Traceback*) r1=traceback;; esac
+  grep -q "^$sh/kt " "$ktw/fpa.registered"; r2=$?
+  grep -qF "$(dname "$sh/kt") " "$ktw/allowed_signers"
+  check "an unregister whose trust root cannot be replaced leaves the key registered and trusted" "2 0 0" "$r1 $r2 $?"
+else
+  echo "skip -- no file here refuses to be replaced (chflags, or chattr as root); the unregister-order check needs one"
 fi
 mkcat "$sh/kp" https://kp.example; kpw="$sh/kpw"; mkdir -p "$kpw"
 printf '*@kp.example namespaces="foreign-prompts" %s\n' "$(cut -d' ' -f1,2 "$sh/kp/.fpa/signing_key.pub")" > "$kpw/allowed_signers"
