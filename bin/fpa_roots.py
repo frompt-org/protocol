@@ -357,7 +357,8 @@ def read_names(ws):
     except (OSError, ValueError, RecursionError) as exc:
         raise StateError(f"{path} cannot be read ({type(exc).__name__})") from None
     keys = data.get("keys") if isinstance(data, dict) else None
-    if not (isinstance(data, dict) and set(data) == {"version", "keys"} and data["version"] == 1
+    if not (isinstance(data, dict) and set(data) == {"version", "keys"} and type(data["version"]) is int
+            and data["version"] == 1
             and isinstance(keys, dict)
             and all(isinstance(k, str) and _FINGERPRINT.fullmatch(k) and kept_line_ok(v)
                     for k, v in keys.items())):

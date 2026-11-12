@@ -94,7 +94,10 @@ if [ -n "$keygen" ]; then
 key, here = os.path.realpath(sys.argv[1]), sys.argv[2]
 ident = lambda st: (st.st_dev, st.st_ino)
 cat = ident(os.stat(here))
-fpa = ident(os.stat(os.path.join(here, ".fpa"))) if os.path.isdir(os.path.join(here, ".fpa")) else None
+# .fpa is the ignored folder only when it is a directory, not a link: a link would
+# make "under .fpa/" mean wherever it points, inside the catalog included.
+d = os.path.join(here, ".fpa")
+fpa = ident(os.stat(d)) if os.path.isdir(d) and not os.path.islink(d) else None
 # the deepest part of the resolved path that exists, and the names below it
 q, below = key, []
 while not os.path.lexists(q):
@@ -112,7 +115,12 @@ while True:
     if parent == q:
         break
     below.insert(0, os.path.basename(q)); q = parent
-print(where)' "$key" "$here")
+print(where)' "$key" "$here" 2>/dev/null) || where=unresolved
+  if [ "$where" = unresolved ]; then
+    echo "fp-sign: $key cannot be resolved (a link loop, or a directory this tool cannot read) -- refusing" >&2
+    echo "  to write a private key where it cannot tell whether that is inside the catalog." >&2
+    exit 2
+  fi
   if [ "$where" = catalog ]; then
     echo "fp-sign: $key is inside the catalog $here but not under its .fpa/, so it would be" >&2
     echo "  published with the catalog -- refusing to write a private key there." >&2

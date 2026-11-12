@@ -38,8 +38,8 @@ unregistered and registered again with the new key at the same address, and the 
 the name. A new key at an address whose catalog is bound to another name is refused, and
 `fp-register` prints the binding and floor entries the pilot would clear (FPA.md M6b).
 `fp-register --check-names` lists every trust-root name, the addresses its key is registered at,
-the bindings kept for unregistered keys and the kept lines (with the file to delete one from), and
-changes nothing. The registration line in
+the bindings kept for unregistered keys and the kept lines, which live in `.fpa/key-names.json`
+(delete an entry there to forget one), and changes nothing. The registration line in
 `fpa.registered` records the catalog, the key's fingerprint, the pin mode, when, and who. That line
 is the consent.
 
