@@ -44,3 +44,18 @@ Every tool is a plain script in [`bin/`](../../bin/). Each prints its full usage
 | `fp-docscheck` | Every §-reference into FPA.md resolves; every relative link exists. | `fp-docscheck .` |
 | `fp-claimcheck` | The docs still describe the tool that exists; retired words stay retired. | `fp-claimcheck .` |
 | `fp-demo` | Show late binding, and the digest check biting. | `fp-demo` |
+
+## Catalog addresses
+
+What `--from` and `fp-register` accept:
+
+| Address | Reaches |
+|---|---|
+| `/opt/prompts` | a directory |
+| `https://prompts.example.com` | a static server, anonymously |
+| `git+https://git.example.com/team/frompts.git[@ref]` | a repository on any git server, with git's own credential |
+| `git+ssh://git@git.example.com/team/frompts.git[@ref]` | the same over SSH |
+| `git+file:///srv/git/frompts.git[@ref]` | a repository on this machine |
+| `gh:owner/repo@ref` | a GitHub repository, through the GitHub API |
+
+A document inside a git catalog is `<catalog>::<path>`, for `fp-lint`. Without `@ref`, a git catalog is read at its default branch.

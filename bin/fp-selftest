@@ -344,6 +344,62 @@ else
   echo "skip -- gh not authenticated; private-transport check needs it"
 fi
 
+# --- any git server: a catalog is a repository, git is the transport ---------
+# git+<url>[@ref] reaches a catalog on any git server with git itself and the
+# caller's own git credential. Built in a scratch workspace so the tree stays clean.
+if command -v git >/dev/null 2>&1; then
+  gws=$(mktemp -d 2>/dev/null || echo "/tmp/fp-git-$$"); mkdir -p "$gws/ws" "$gws/cat/prompts"
+  cp -R "$here/bin" "$here/allowed_signers" "$gws/ws/"
+  cp "$here"/index.json "$here"/index.json.sig "$gws/cat/"; cp -R "$here"/prompts/. "$gws/cat/prompts/"
+  gitc() { git -C "$1" -c user.name=selftest -c user.email=selftest@example.invalid "${@:2}"; }
+  git -c init.defaultBranch=main init -q "$gws/cat" && gitc "$gws/cat" add -A && gitc "$gws/cat" commit -qm catalog
+  src="git+file://$gws/cat@main"
+  "$gws/ws/bin/fp-register" "$src" --pin latest --as selftest >/dev/null 2>&1 </dev/null
+  check "fp-register accepts a catalog served from a git repository" 0 $?
+  out=$("$gws/ws/bin/fp-resolve" repo-recon --from "$src" --record 2>/dev/null </dev/null); rc=$?
+  [ $rc -eq 0 ] && printf '%s' "$out" | grep -q 'verified=registered' && printf '%s' "$out" | grep -q ' commit='
+  check "fp-resolve adopts from a git catalog, verified, and records the commit" 0 $?
+  gitc "$gws/cat" branch -q release/2026
+  "$gws/ws/bin/fp-register" "git+file://$gws/cat@release/2026" --as selftest >/dev/null 2>&1 </dev/null
+  check "a ref containing / is a ref, not a path" 0 $?
+  "$gws/ws/bin/fp-lint" "$src::prompts/repo-recon/1.1.0.frompt.md" 2>/dev/null | grep -q VALID
+  check "fp-lint reads a document as <catalog>::<path> from a git catalog" 0 $?
+  printf '\n<!-- unsigned change -->\n' >> "$gws/cat/prompts/repo-recon/1.1.0.frompt.md"
+  gitc "$gws/cat" commit -qam "unsigned change"
+  "$gws/ws/bin/fp-resolve" repo-recon --from "$src" >/dev/null 2>&1 </dev/null
+  check "a commit that changes a document without re-signing is refused" 1 $?
+  "$gws/ws/bin/fp-verify" --from "git+https://reader:secret@example.invalid/frompts.git" --registering >/dev/null 2>&1 </dev/null
+  check "a git address carrying a password is refused before anything is fetched" 2 $?
+  "$gws/ws/bin/fp-verify" --from "git+file://$gws/no-such-repo@main" --registering >/dev/null 2>&1 </dev/null
+  check "an unreachable git catalog fails closed with exit 2" 2 $?
+  # A branch moves both ways. Forward is a new signed manifest and is followed;
+  # force-moving it back serves an older signed one, which is a rollback (M6).
+  ssh-keygen -q -t ed25519 -N "" -C git-selftest -f "$gws/key" >/dev/null 2>&1
+  printf 'git-selftest %s\n' "$(cat "$gws/key.pub")" >> "$gws/ws/allowed_signers"
+  mkdir -p "$gws/cat2/prompts"; cp -R "$here"/prompts/. "$gws/cat2/prompts/"
+  git -c init.defaultBranch=main init -q "$gws/cat2"
+  for serial in 1000 1001; do
+    python3 - "$here/index.json" "$gws/cat2/index.json" "$serial" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1]))
+m["base"], m["serial"] = "https://example.invalid/git-selftest/prompts", int(sys.argv[3])
+open(sys.argv[2], "w").write(json.dumps(m, indent=2, sort_keys=True) + "\n")
+PY
+    rm -f "$gws/cat2/index.json.sig"
+    ssh-keygen -Y sign -f "$gws/key" -n foreign-prompts "$gws/cat2/index.json" >/dev/null 2>&1
+    gitc "$gws/cat2" add -A && gitc "$gws/cat2" commit -qm "serial $serial"
+    "$gws/ws/bin/fp-verify" --from "git+file://$gws/cat2@main" --registering >"$gws/out" 2>&1 </dev/null
+  done
+  grep -q "serial 1001" "$gws/out"
+  check "a git catalog follows its branch to a newer signed manifest" 0 $?
+  gitc "$gws/cat2" reset -q --hard HEAD~1
+  "$gws/ws/bin/fp-verify" --from "git+file://$gws/cat2@main" --registering >/dev/null 2>&1 </dev/null
+  check "a branch force-moved back to an older signed manifest is refused as a rollback" 1 $?
+  rm -rf "$gws"
+else
+  echo "skip -- git not installed; git transport checks need it"
+fi
+
 # --- freshness is per catalog, not per client --------------------------------
 # Two catalogs, two serial lines. One global floor meant a brand new catalog
 # starting at 1 read as a rollback of an unrelated one already at 45.

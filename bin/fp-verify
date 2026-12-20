@@ -53,15 +53,28 @@ if [ -n "$from" ] && [ -z "$registering" ] && [ -f "$here/fpa.registered" ]; the
   fi
 fi
 
-work="$here"
+work="$here"; gitcommit=""
 if [ -n "$from" ]; then
   [ -f allowed_signers ] || { echo "fp-verify: no local allowed_signers -- the trust root must be
   pinned locally, never taken from the host it checks. Failing closed." >&2; exit 2; }
   work=$(mktemp -d 2>/dev/null || echo "/tmp/fp-from-$$") || exit 2
   mkdir -p "$work" || exit 2
   cp allowed_signers "$work/" || exit 2
+  case "$from" in
+    git+*)
+      # Any git server: git fetches with the caller's own credential (a helper or an
+      # SSH key), and every file below is read from that one commit.
+      gitcommit=$(python3 "$here/bin/fpa_git.py" fetch "$from" "$here") || {
+        echo "fp-verify: cannot fetch $from -- cannot verify, failing closed" >&2; exit 2; }
+      ;;
+  esac
   for f in index.json index.json.sig; do
     case "$from" in
+      git+*)
+        if ! python3 "$here/bin/fpa_git.py" cat "$from" "$here" "$gitcommit" "$f" > "$work/$f"; then
+          echo "fp-verify: cannot read $f from $from -- cannot verify, failing closed" >&2; exit 2
+        fi
+        ;;
       gh:*)
         # A private catalog needs no publication, only the credential the pilot
         # already holds. The API's raw media type returns the blob itself.
@@ -133,10 +146,20 @@ if [ "${1:-}" = "--base" ]; then
   fi
 fi
 
-python3 - "$id" "$base" "$here" "$from" "$context" "$manifest_out" <<'PY'
+python3 - "$id" "$base" "$here" "$from" "$context" "$manifest_out" "$gitcommit" <<'PY'
 import hashlib, json, pathlib, sys, urllib.request
 wanted, base, root, origin = sys.argv[1], sys.argv[2], pathlib.Path(sys.argv[3]), sys.argv[4]
 context, manifest_out = sys.argv[5], sys.argv[6]
+gitcommit = sys.argv[7]
+
+
+def keep_manifest():
+    pathlib.Path(manifest_out).write_bytes(pathlib.Path("index.json").read_bytes())
+    if gitcommit:
+        # fp-resolve reads documents from the commit that was verified, never a newer one.
+        pathlib.Path(manifest_out + ".commit").write_text(gitcommit + "\n")
+
+
 manifest = json.load(open("index.json"))
 # Expiry first, because it is the half that needs no memory. A serial floor only
 # protects a client that has already seen something newer; a fresh agent, a wiped
@@ -184,8 +207,9 @@ seen.parent.mkdir(parents=True, exist_ok=True)
 seen.write_text(json.dumps(floors, indent=2, sort_keys=True) + "\n")
 if not wanted:
     if manifest_out:
-        pathlib.Path(manifest_out).write_bytes(pathlib.Path("index.json").read_bytes())
-    print(f"manifest current: serial {serial} expires {not_after}")
+        keep_manifest()
+    print(f"manifest current: serial {serial} expires {not_after}"
+          + (f" commit {gitcommit[:12]}" if gitcommit else ""))
     sys.exit(0)
 wanted, _, selector = wanted.partition("@")
 group = next((p for p in manifest["prompts"] if p["id"] == wanted), None)
@@ -205,12 +229,18 @@ entry = dict(entry, id=wanted)
 # base baked into whatever copy happened to be on disk.
 if base:
     src = f"{base.rstrip('/')}/{entry['file']}"
+elif origin.startswith("git+"):
+    src = f"{origin}::prompts/{entry['file']}"
 elif origin:
     src = f"{origin.rstrip('/')}/prompts/{entry['file']}"
 else:
     src = f"{manifest['base']}/{entry['file']}"
 try:
-    if src.startswith("gh:"):
+    if src.startswith("git+"):
+        sys.path.insert(0, str(root / "bin"))
+        import fpa_git
+        raw = fpa_git.read(src, root, gitcommit)
+    elif src.startswith("gh:"):
         import subprocess
         spec = src[3:]
         repo, _, rest = spec.partition("@")
@@ -243,7 +273,8 @@ if soon <= 3:
     print(f"fp-verify: note -- this manifest expires in {soon} day(s), on {not_after}",
           file=sys.stderr)
 if manifest_out:
-    pathlib.Path(manifest_out).write_bytes(pathlib.Path("index.json").read_bytes())
+    keep_manifest()
 print(f"authorized: {wanted} v{entry['version']} digest {got[:12]} "
-      f"contexts [{entry['contexts']}] serial {serial} expires {not_after} source {src}")
+      f"contexts [{entry['contexts']}] serial {serial} expires {not_after} source {src}"
+      + (f" commit {gitcommit[:12]}" if gitcommit else ""))
 PY

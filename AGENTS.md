@@ -17,8 +17,8 @@ export PATH="$HOME/frompt-protocol/bin:$PATH"
 cd ~/frompt-protocol && make test        # proves the checkout works: expect "all checks passed"
 ```
 
-Requires `bash`, `python3`, `ssh-keygen`, `curl`. Optional: `gh` (the `gh:` transport for private
-catalogs), [SkillSpector](https://github.com/NVIDIA/SkillSpector) (`fp-assay`), `codex` or `agy`
+Requires `bash`, `python3`, `ssh-keygen`, `curl`. Optional: `git` (the `git+` transport: a catalog on any git
+server), `gh` (the `gh:` transport through the GitHub API), [SkillSpector](https://github.com/NVIDIA/SkillSpector) (`fp-assay`), `codex` or `agy`
 (`fp-conform`).
 
 **The checkout is the workspace.** `fpa.registered` (which catalogs this workspace consented to),
