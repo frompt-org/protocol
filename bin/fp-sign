@@ -8,7 +8,27 @@
 #
 #   fp-sign                        # sign index.json with .fpa/signing_key
 #   fp-sign --keygen               # create that key if it does not exist
-#   FPA_SIGNING_KEY=~/.ssh/id_ed25519 fp-sign
+#   fp-sign --catalog DIR          # name the catalog instead of standing in it
+#   FPA_SIGNING_KEY=~/.ssh/id_ed25519 fp-sign --catalog DIR
+#
+# FPA_SIGNING_KEY and FPA_SIGNING_CERT, given relative, are taken from where you
+# stand, never from the catalog directory.
+#
+# FPA_SIGNING_CERT names a certificate for the signing key: the manifest is then
+# signed as that certificate, for clients that trust its authority (FPA.md M7b).
+# A certificate is used only when named -- never a <key>-cert.pub found beside the
+# key -- and it may be kept anywhere. It must certify that key, name exactly one
+# principal, and come from an authority with a cert-authority line in the
+# catalog's allowed_signers, the rules fp-verify applies. Unset or empty, the key
+# signs as itself.
+#
+# It signs the catalog named by --catalog or FPA_CATALOG, else the one
+# bin/fpa_roots.py finds: the nearest directory upward holding
+# frompt-catalog.json, else this checkout. A key from outside the catalog
+# (FPA_SIGNING_KEY) signs only a catalog named explicitly: finding one by where
+# you stand is a convenience for the catalog's own key. The identity
+# is FPA_SIGNING_IDENTITY, else the catalog's `identity`, else
+# foreign-prompts-publisher.
 #
 # Uses ssh-keygen -Y, which is present wherever OpenSSH is, needs no GPG
 # keyring, and verifies with a plain allowed_signers file.
@@ -16,51 +36,274 @@
 # The private key never enters the repository (.fpa/ is gitignored). What ships
 # is index.json, index.json.sig and allowed_signers -- enough to verify, not
 # enough to forge.
+#
+# Exit: 0 signed and verified · 1 could not sign, or the signature did not verify;
+# index.json.sig is then as it was · 2 unusable input (no key, no index.json, a
+# certificate that cannot sign, a key path inside the catalog but outside .fpa/).
 set -euo pipefail
-here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# Names and principals are read as UTF-8 whatever the locale says.
+export PYTHONUTF8=1
+tools=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+keygen=""; named="${FPA_CATALOG:-}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --keygen) keygen=1 ;;
+    --catalog) [ $# -ge 2 ] || { echo "fp-sign: --catalog needs a value" >&2; exit 2; }
+               named="$2"; shift ;;
+    *) echo "fp-sign: unknown argument $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+# Paths in the environment are the caller's: resolved where the caller stands,
+# before this changes into the catalog. Taken from the catalog instead, a relative
+# FPA_SIGNING_KEY with --keygen put a private key inside the catalog.
+abspath() { case "$1" in ""|/*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$PWD" "$1" ;; esac; }
+FPA_SIGNING_KEY=$(abspath "${FPA_SIGNING_KEY:-}")
+FPA_SIGNING_CERT=$(abspath "${FPA_SIGNING_CERT:-}")
+if [ -n "${FPA_SIGNING_KEY:-}" ] && [ -z "$named" ]; then
+  echo "fp-sign: FPA_SIGNING_KEY is set, so name the catalog to sign with --catalog DIR (or FPA_CATALOG)." >&2
+  echo "  A key from outside a catalog signs only a catalog somebody named, never the one you stand in." >&2
+  exit 2
+fi
+if [ -n "$named" ]; then
+  here=$(cd "$named" 2>/dev/null && pwd) || { echo "fp-sign: no catalog directory at $named" >&2; exit 2; }
+else
+  here=$(python3 "$tools/bin/fpa_roots.py" catalog)
+fi
 cd "$here"
 
 key="${FPA_SIGNING_KEY:-$here/.fpa/signing_key}"
-identity="${FPA_SIGNING_IDENTITY:-foreign-prompts-publisher}"
+configured=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("identity",""))' \
+  frompt-catalog.json 2>/dev/null || true)
+identity="${FPA_SIGNING_IDENTITY:-${configured:-foreign-prompts-publisher}}"
+case "$identity" in *[[:space:],]*|"") echo "fp-sign: identity '$identity' cannot contain spaces or commas -- it is an allowed_signers principal" >&2; exit 2;; esac
 
-if [ "${1:-}" = "--keygen" ]; then
+# Whether git keeps the private key out of the catalog's repository: said only when
+# it does, never assumed.
+ignored() { git -C "$here" check-ignore -q -- "$key" 2>/dev/null; }
+
+if [ -n "$keygen" ]; then
+  # Inside the catalog a private key goes only under .fpa/, which the catalog's
+  # .gitignore keeps out; anywhere else in it would be published with it.
+  # Decided as the system will resolve the path when it writes the key: links
+  # followed and `..` taken after them (realpath, never a fold of the spelling),
+  # then compared by device and inode, so a volume that ignores letter case is
+  # covered too. Inside the catalog the key must be a file under its .fpa/
+  # directory -- not .fpa itself.
+  where=$(python3 -c 'import os, sys
+key, here = os.path.realpath(sys.argv[1]), sys.argv[2]
+ident = lambda st: (st.st_dev, st.st_ino)
+cat = ident(os.stat(here))
+# .fpa is the ignored folder only when it is a directory, not a link: a link would
+# make "under .fpa/" mean wherever it points, inside the catalog included.
+d = os.path.join(here, ".fpa")
+fpa = ident(os.stat(d)) if os.path.isdir(d) and not os.path.islink(d) else None
+# the deepest part of the resolved path that exists, and the names below it
+q, below = key, []
+while not os.path.lexists(q):
+    q, name = os.path.split(q)
+    below.insert(0, name)
+q = os.path.realpath(q)
+where = "outside"
+while True:
+    st = ident(os.stat(q))
+    if fpa is not None and st == fpa:
+        where = "fpa" if below else "catalog"; break
+    if st == cat:
+        where = "fpa" if len(below) >= 2 and below[0] == ".fpa" else "catalog"; break
+    parent = os.path.dirname(q)
+    if parent == q:
+        break
+    below.insert(0, os.path.basename(q)); q = parent
+print(where)' "$key" "$here" 2>/dev/null) || where=unresolved
+  if [ "$where" = unresolved ]; then
+    echo "fp-sign: $key cannot be resolved (a link loop, or a directory this tool cannot read) -- refusing" >&2
+    echo "  to write a private key where it cannot tell whether that is inside the catalog." >&2
+    exit 2
+  fi
+  if [ "$where" = catalog ]; then
+    echo "fp-sign: $key is inside the catalog $here but not under its .fpa/, so it would be" >&2
+    echo "  published with the catalog -- refusing to write a private key there." >&2
+    exit 2
+  fi
   mkdir -p "$(dirname "$key")"
   if [ -f "$key" ]; then
     echo "fp-sign: $key already exists; refusing to overwrite a signing key" >&2
     exit 2
   fi
   ssh-keygen -t ed25519 -N "" -C "$identity" -f "$key" >/dev/null
-  echo "created $key (gitignored) and $key.pub"
+  if ignored; then
+    echo "created $key (gitignored) and $key.pub"
+  else
+    echo "created $key and $key.pub -- keep the private key out of every repository"
+  fi
 fi
 
 [ -f "$key" ] || { echo "fp-sign: no signing key at $key -- run 'fp-sign --keygen'" >&2; exit 2; }
 [ -f index.json ] || { echo "fp-sign: no index.json -- run bin/fp-index" >&2; exit 2; }
 
-# ssh-keygen -Y sign PROMPTS before overwriting an existing .sig, and answers "no"
-# and exits 0 when stdin is closed. It reported success while leaving a stale
-# signature in place -- a publisher accidentally serving yesterday's signed
-# manifest is a rollback nobody had to attack for.
-rm -f index.json.sig
-if ! ssh-keygen -Y sign -f "$key" -n foreign-prompts index.json >/dev/null 2>&1; then
-  echo "fp-sign: ssh-keygen could not sign index.json" >&2
-  exit 1
+# Signing happens on a copy of index.json in a scratch directory, and the signature
+# is verified there; only then is it put in place, by a rename in the catalog. A
+# run that cannot sign, whose signature does not verify, or that is stopped part
+# way leaves the existing index.json.sig exactly as it was.
+# A KILL cannot be trapped: one between the copy and the rename leaves the hidden
+# .index.json.sig.<pid> beside index.json, and nothing else.
+pair=""; placing="$here/.index.json.sig.$$"
+trap '[ -z "$pair" ] || rm -rf "$pair"; rm -f "$placing"' EXIT
+trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+tmproot=${TMPDIR:-/tmp}
+pair=$(mktemp -d "${tmproot%/}/fp-sign.XXXXXXXX") || { echo "fp-sign: cannot make a scratch directory" >&2; exit 2; }
+cp index.json "$pair/index.json" || { echo "fp-sign: cannot copy index.json" >&2; exit 2; }
+refuse() { echo "fp-sign: $1" >&2; [ -z "${2:-}" ] || echo "  $2" >&2; echo "  index.json.sig is as it was." >&2; exit 1; }
+stage() { # the verified signature, beside index.json, for the bytes it signs -- before anything else is written
+  cmp -s "$pair/index.json" index.json || refuse "index.json changed while it was being signed -- run fp-sign again"
+  cp "$pair/index.json.sig" "$placing" || { echo "fp-sign: cannot write beside index.json.sig" >&2; exit 1; }
+  # A replaced signature keeps its mode, as a replaced allowed_signers does; a new
+  # one gets what the umask gives any new file.
+  if [ -f index.json.sig ]; then
+    mode=$(python3 -c 'import os, stat, sys; print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode))[2:])' index.json.sig) \
+      && chmod "$mode" "$placing" || { echo "fp-sign: cannot give the new signature the old one's mode" >&2; exit 1; }
+  fi
+}
+place() { # the staged signature, renamed into place: never partial, never across devices
+  mv -f "$placing" index.json.sig || { echo "fp-sign: cannot write index.json.sig" >&2; exit 1; }
+}
+
+# A key certified by an authority (FPA.md M7b) signs as its certificate, which is
+# what lets a client trust the authority rather than this key. There is then no
+# key line to publish: allowed_signers names the authority, and the authority
+# distributes that line, not each publisher it certifies.
+cert="${FPA_SIGNING_CERT:-}"
+if [ -n "$cert" ]; then
+  # Everything given is checked before anything is signed: a certificate that
+  # cannot sign is exit 2, as a missing key is.
+  unusable() { echo "fp-sign: $1" >&2; [ -z "${2:-}" ] || echo "  $2" >&2; exit 2; }
+  [ -f "$cert" ] || unusable "FPA_SIGNING_CERT names $cert, which does not exist"
+  [ -f "$key.pub" ] || unusable "no public key at $key.pub to match the certificate against"
+  [ -f allowed_signers ] || unusable "no allowed_signers in $here to check the certificate against"
+  # The rules fp-verify applies (FPA.md M7b): the certificate certifies this key,
+  # names exactly one principal, and its authority has a cert-authority line here.
+  certinfo=$(python3 - "$tools/bin" "$cert" "$key.pub" allowed_signers <<'PY'
+import base64, sys
+sys.path.insert(0, sys.argv[1])
+import fpa_roots
+try:
+    c = fpa_roots.certificate_file(open(sys.argv[2]).read())
+    key = fpa_roots.ssh_fingerprint(base64.b64decode(open(sys.argv[3]).read().split()[1], validate=True))
+    lines = fpa_roots.authority_lines(open(sys.argv[4]).read(), c["authority"])
+except (ValueError, IndexError, OSError) as exc:
+    print(f"cannot read: {exc}")
+    sys.exit(1)
+if c["certified"] != key:
+    print(f"certifies {c['certified']}, not the signing key {key}")
+    sys.exit(1)
+if len(c["principals"]) != 1:
+    print(f"names {len(c['principals'])} principals; a certificate signs only when it names "
+          "exactly one (FPA.md M7b)")
+    sys.exit(1)
+if not lines:
+    print(f"was issued by {c['authority']}, and allowed_signers has no cert-authority line for "
+          "that authority")
+    sys.exit(1)
+print(c["authority"])
+print(c["principals"][0])
+print("\n".join(lines))
+PY
+) || unusable "certificate $cert $certinfo" "A certificate signs only for the key it certifies (FPA_SIGNING_KEY, else .fpa/signing_key), under one principal, for an authority this catalog names."
+  authority=$(printf '%s\n' "$certinfo" | sed -n 1p)
+  principal=$(printf '%s\n' "$certinfo" | sed -n 2p)
+  # ssh-keygen takes the private key from beside the certificate it is given, so
+  # both are linked, under the names it expects, into the scratch directory: the
+  # certificate may live anywhere, and the key used is the one checked above.
+  ln -s "$key" "$pair/key" && ln -s "$cert" "$pair/key-cert.pub" \
+    || unusable "cannot link the key and the certificate in a scratch directory"
+  printf '%s\n' "$certinfo" | sed -n '3,$p' > "$pair/authority_only"
+  ssh-keygen -Y sign -f "$pair/key-cert.pub" -n foreign-prompts "$pair/index.json" >/dev/null 2>&1 \
+    || refuse "ssh-keygen could not sign index.json with certificate $cert"
+  if ! ssh-keygen -Y verify -f "$pair/authority_only" -I "$principal" -n foreign-prompts \
+       -s "$pair/index.json.sig" < "$pair/index.json" >/dev/null 2>&1; then
+    refuse "signed with certificate $cert, but the authority's line in allowed_signers does not accept it" \
+      "(a principal outside its pattern, or a certificate not valid now). Fix the line, or renew the certificate."
+  fi
+  stage
+  place
+  echo "signed index.json -> index.json.sig with a certificate (verified)"
+  echo "principal $principal, authority $authority"
+  echo
+  echo "The signature verifies only while the certificate is valid. Commit index.json and"
+  echo "index.json.sig; clients trust the authority's cert-authority line, not this key."
+  exit 0
 fi
+
+# The signature is made in the scratch directory, where no earlier one exists:
+# ssh-keygen -Y sign prompts before overwriting a .sig and, with stdin closed,
+# answers "no" and exits 0 -- which once left yesterday's signature in place as if
+# today's had been made.
+ssh-keygen -Y sign -f "$key" -n foreign-prompts "$pair/index.json" >/dev/null 2>&1 \
+  || refuse "ssh-keygen could not sign index.json with $key"
+# Never claim a signature without checking it: against the line this run publishes.
+printf '%s %s\n' "$identity" "$(cat "$key.pub")" > "$pair/allowed_signers"
+if ! ssh-keygen -Y verify -f "$pair/allowed_signers" -I "$identity" -n foreign-prompts \
+     -s "$pair/index.json.sig" < "$pair/index.json" >/dev/null 2>&1; then
+  refuse "the signature $key made does not verify against $key.pub" \
+    "Is $key.pub the public half of $key?"
+fi
+# What is there now, so that a signature that fails its last check in place puts
+# both files back as they were.
+[ ! -f index.json.sig ] || cp -p index.json.sig "$pair/old-index.json.sig" || { echo "fp-sign: cannot keep a copy of index.json.sig" >&2; exit 1; }
+[ ! -f allowed_signers ] || cp -p allowed_signers "$pair/old-allowed_signers" || { echo "fp-sign: cannot keep a copy of allowed_signers" >&2; exit 1; }
+restore() { # put back what was there before this run, each file whole; prints what it could not
+  local f failed=""
+  for f in index.json.sig allowed_signers; do
+    if [ -f "$pair/old-$f" ]; then
+      { cp -p "$pair/old-$f" "$placing" && mv -f "$placing" "$f"; } 2>/dev/null || failed="$failed $f"
+    else
+      rm -f "$f" 2>/dev/null || failed="$failed $f"
+    fi
+  done
+  printf '%s' "${failed# }"
+}
+stage
 # Merge, do not overwrite: allowed_signers is also this workspace's trust root
 # for OTHER publishers' catalogs, and an earlier version replaced the whole file
 # with one line every time it signed -- silently dropping every registered key.
-tmp_signers=$(mktemp 2>/dev/null || echo "/tmp/fp-signers-$$")
-{ [ -f allowed_signers ] && awk -v id="$identity" '$1 != id' allowed_signers; printf '%s %s\n' "$identity" "$(cat "$key.pub")"; } > "$tmp_signers"
-mv "$tmp_signers" allowed_signers
-
-# Never claim a signature without checking it. This is the cheap half of the
-# whole mechanism, and skipping it is how the stale .sig went unnoticed.
+# Written under the state lock and replaced whole, since where catalog and
+# workspace are one directory a registration may be writing it too.
+python3 - "$tools/bin" "$here" "$identity" "$key.pub" <<'PY' || { echo "fp-sign: cannot write allowed_signers" >&2; exit 1; }
+import pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import fpa_roots
+here, identity, pub = pathlib.Path(sys.argv[2]), sys.argv[3], pathlib.Path(sys.argv[4])
+with fpa_roots.state_lock(here):
+    path = here / "allowed_signers"
+    keep = [l for l in (path.read_text().splitlines() if path.exists() else [])
+            if (l.split() or [""])[0] != identity]
+    fpa_roots.write_text_atomic(path, "\n".join(keep + [f"{identity} {pub.read_text().strip()}"]) + "\n")
+PY
+place
+# And once more in place, against the allowed_signers just written.
 if ! ssh-keygen -Y verify -f allowed_signers -I "$identity" -n foreign-prompts \
      -s index.json.sig < index.json >/dev/null 2>&1; then
-  echo "fp-sign: wrote a signature that does not verify -- refusing to claim success" >&2
+  echo "fp-sign: the signature in place does not verify against allowed_signers -- refusing to claim success" >&2
+  left=$(restore)
+  if [ -z "$left" ]; then
+    echo "  index.json.sig and allowed_signers are as they were." >&2
+  else
+    echo "fp-sign: could not put back: $left. Those files are as this run left them, and" >&2
+    echo "  index.json.sig may not verify against allowed_signers: run fp-sign again, or restore them by hand." >&2
+  fi
   exit 1
 fi
+fingerprint=$(ssh-keygen -lf "$key.pub" | awk '{print $2}')
 echo "signed index.json -> index.json.sig (verified)"
 echo "published allowed_signers for identity '$identity'"
+echo "key fingerprint $fingerprint"
 echo
-echo "The private key stays in $key and is gitignored. Commit index.json,"
+if ignored; then
+  echo "The private key stays in $key and is gitignored. Commit index.json,"
+else
+  echo "The private key stays in $key; keep it out of every repository. Commit index.json,"
+fi
 echo "index.json.sig and allowed_signers; a managed agent needs exactly those three."
+echo "Publish the fingerprint somewhere other than the catalog -- a client registers with"
+echo "  fp-register <url> --key $fingerprint"
