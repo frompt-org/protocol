@@ -11,6 +11,17 @@
 #   fp-sign --catalog DIR          # name the catalog instead of standing in it
 #   FPA_SIGNING_KEY=~/.ssh/id_ed25519 fp-sign --catalog DIR
 #
+# FPA_SIGNING_KEY and FPA_SIGNING_CERT, given relative, are taken from where you
+# stand, never from the catalog directory.
+#
+# FPA_SIGNING_CERT names a certificate for the signing key: the manifest is then
+# signed as that certificate, for clients that trust its authority (FPA.md M7b).
+# A certificate is used only when named -- never a <key>-cert.pub found beside the
+# key -- and it may be kept anywhere. It must certify that key, name exactly one
+# principal, and come from an authority with a cert-authority line in the
+# catalog's allowed_signers, the rules fp-verify applies. Unset or empty, the key
+# signs as itself.
+#
 # It signs the catalog named by --catalog or FPA_CATALOG, else the one
 # bin/fpa_roots.py finds: the nearest directory upward holding
 # frompt-catalog.json, else this checkout. A key from outside the catalog
@@ -25,7 +36,13 @@
 # The private key never enters the repository (.fpa/ is gitignored). What ships
 # is index.json, index.json.sig and allowed_signers -- enough to verify, not
 # enough to forge.
+#
+# Exit: 0 signed and verified · 1 could not sign, or the signature did not verify;
+# index.json.sig is then as it was · 2 unusable input (no key, no index.json, a
+# certificate that cannot sign, a key path inside the catalog but outside .fpa/).
 set -euo pipefail
+# Names and principals are read as UTF-8 whatever the locale says.
+export PYTHONUTF8=1
 tools=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 keygen=""; named="${FPA_CATALOG:-}"
 while [ $# -gt 0 ]; do
@@ -37,6 +54,12 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+# Paths in the environment are the caller's: resolved where the caller stands,
+# before this changes into the catalog. Taken from the catalog instead, a relative
+# FPA_SIGNING_KEY with --keygen put a private key inside the catalog.
+abspath() { case "$1" in ""|/*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$PWD" "$1" ;; esac; }
+FPA_SIGNING_KEY=$(abspath "${FPA_SIGNING_KEY:-}")
+FPA_SIGNING_CERT=$(abspath "${FPA_SIGNING_CERT:-}")
 if [ -n "${FPA_SIGNING_KEY:-}" ] && [ -z "$named" ]; then
   echo "fp-sign: FPA_SIGNING_KEY is set, so name the catalog to sign with --catalog DIR (or FPA_CATALOG)." >&2
   echo "  A key from outside a catalog signs only a catalog somebody named, never the one you stand in." >&2
@@ -55,27 +78,131 @@ configured=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get
 identity="${FPA_SIGNING_IDENTITY:-${configured:-foreign-prompts-publisher}}"
 case "$identity" in *[[:space:],]*|"") echo "fp-sign: identity '$identity' cannot contain spaces or commas -- it is an allowed_signers principal" >&2; exit 2;; esac
 
+# Whether git keeps the private key out of the catalog's repository: said only when
+# it does, never assumed.
+ignored() { git -C "$here" check-ignore -q -- "$key" 2>/dev/null; }
+
 if [ -n "$keygen" ]; then
+  # Inside the catalog a private key goes only under .fpa/, which the catalog's
+  # .gitignore keeps out; anywhere else in it would be published with it.
+  where=$(python3 -c 'import os, sys
+k, h = os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2])
+print("fpa" if k.startswith(os.path.join(h, ".fpa") + os.sep) else "catalog" if k.startswith(h + os.sep) else "outside")' "$key" "$here")
+  if [ "$where" = catalog ]; then
+    echo "fp-sign: $key is inside the catalog $here but not under its .fpa/, so it would be" >&2
+    echo "  published with the catalog -- refusing to write a private key there." >&2
+    exit 2
+  fi
   mkdir -p "$(dirname "$key")"
   if [ -f "$key" ]; then
     echo "fp-sign: $key already exists; refusing to overwrite a signing key" >&2
     exit 2
   fi
   ssh-keygen -t ed25519 -N "" -C "$identity" -f "$key" >/dev/null
-  echo "created $key (gitignored) and $key.pub"
+  if ignored; then
+    echo "created $key (gitignored) and $key.pub"
+  else
+    echo "created $key and $key.pub -- keep the private key out of every repository"
+  fi
 fi
 
 [ -f "$key" ] || { echo "fp-sign: no signing key at $key -- run 'fp-sign --keygen'" >&2; exit 2; }
 [ -f index.json ] || { echo "fp-sign: no index.json -- run bin/fp-index" >&2; exit 2; }
 
-# ssh-keygen -Y sign PROMPTS before overwriting an existing .sig, and answers "no"
-# and exits 0 when stdin is closed. It reported success while leaving a stale
-# signature in place -- a publisher accidentally serving yesterday's signed
-# manifest is a rollback nobody had to attack for.
-rm -f index.json.sig
-if ! ssh-keygen -Y sign -f "$key" -n foreign-prompts index.json >/dev/null 2>&1; then
-  echo "fp-sign: ssh-keygen could not sign index.json" >&2
-  exit 1
+# Signing happens on a copy of index.json in a scratch directory, and the signature
+# is verified there; only then is it put in place, by a rename in the catalog. A
+# run that cannot sign, whose signature does not verify, or that is stopped part
+# way leaves the existing index.json.sig exactly as it was.
+pair=""; placing="$here/.index.json.sig.$$"
+trap '[ -z "$pair" ] || rm -rf "$pair"; rm -f "$placing"' EXIT
+trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+tmproot=${TMPDIR:-/tmp}
+pair=$(mktemp -d "${tmproot%/}/fp-sign.XXXXXXXX") || { echo "fp-sign: cannot make a scratch directory" >&2; exit 2; }
+cp index.json "$pair/index.json" || { echo "fp-sign: cannot copy index.json" >&2; exit 2; }
+place() { # put the verified signature in place, for the bytes it signs
+  cmp -s "$pair/index.json" index.json || { echo "fp-sign: index.json changed while it was being signed -- run fp-sign again" >&2; exit 1; }
+  cp "$pair/index.json.sig" "$placing" && mv -f "$placing" index.json.sig \
+    || { echo "fp-sign: cannot write index.json.sig" >&2; exit 1; }
+}
+refuse() { echo "fp-sign: $1" >&2; [ -z "${2:-}" ] || echo "  $2" >&2; echo "  index.json.sig is as it was." >&2; exit 1; }
+
+# A key certified by an authority (FPA.md M7b) signs as its certificate, which is
+# what lets a client trust the authority rather than this key. There is then no
+# key line to publish: allowed_signers names the authority, and the authority
+# distributes that line, not each publisher it certifies.
+cert="${FPA_SIGNING_CERT:-}"
+if [ -n "$cert" ]; then
+  # Everything given is checked before anything is signed: a certificate that
+  # cannot sign is exit 2, as a missing key is.
+  unusable() { echo "fp-sign: $1" >&2; [ -z "${2:-}" ] || echo "  $2" >&2; exit 2; }
+  [ -f "$cert" ] || unusable "FPA_SIGNING_CERT names $cert, which does not exist"
+  [ -f "$key.pub" ] || unusable "no public key at $key.pub to match the certificate against"
+  [ -f allowed_signers ] || unusable "no allowed_signers in $here to check the certificate against"
+  # The rules fp-verify applies (FPA.md M7b): the certificate certifies this key,
+  # names exactly one principal, and its authority has a cert-authority line here.
+  certinfo=$(python3 - "$tools/bin" "$cert" "$key.pub" allowed_signers <<'PY'
+import base64, sys
+sys.path.insert(0, sys.argv[1])
+import fpa_roots
+try:
+    c = fpa_roots.certificate_file(open(sys.argv[2]).read())
+    key = fpa_roots.ssh_fingerprint(base64.b64decode(open(sys.argv[3]).read().split()[1], validate=True))
+    lines = fpa_roots.authority_lines(open(sys.argv[4]).read(), c["authority"])
+except (ValueError, IndexError, OSError) as exc:
+    print(f"cannot read: {exc}")
+    sys.exit(1)
+if c["certified"] != key:
+    print(f"certifies {c['certified']}, not the signing key {key}")
+    sys.exit(1)
+if len(c["principals"]) != 1:
+    print(f"names {len(c['principals'])} principals; a certificate signs only when it names "
+          "exactly one (FPA.md M7b)")
+    sys.exit(1)
+if not lines:
+    print(f"was issued by {c['authority']}, and allowed_signers has no cert-authority line for "
+          "that authority")
+    sys.exit(1)
+print(c["authority"])
+print(c["principals"][0])
+print("\n".join(lines))
+PY
+) || unusable "certificate $cert $certinfo" "A certificate signs only for the key it certifies (FPA_SIGNING_KEY, else .fpa/signing_key), under one principal, for an authority this catalog names."
+  authority=$(printf '%s\n' "$certinfo" | sed -n 1p)
+  principal=$(printf '%s\n' "$certinfo" | sed -n 2p)
+  # ssh-keygen takes the private key from beside the certificate it is given, so
+  # both are linked, under the names it expects, into the scratch directory: the
+  # certificate may live anywhere, and the key used is the one checked above.
+  ln -s "$key" "$pair/key" && ln -s "$cert" "$pair/key-cert.pub" \
+    || unusable "cannot link the key and the certificate in a scratch directory"
+  printf '%s\n' "$certinfo" | sed -n '3,$p' > "$pair/authority_only"
+  ssh-keygen -Y sign -f "$pair/key-cert.pub" -n foreign-prompts "$pair/index.json" >/dev/null 2>&1 \
+    || refuse "ssh-keygen could not sign index.json with certificate $cert"
+  if ! ssh-keygen -Y verify -f "$pair/authority_only" -I "$principal" -n foreign-prompts \
+       -s "$pair/index.json.sig" < "$pair/index.json" >/dev/null 2>&1; then
+    refuse "signed with certificate $cert, but the authority's line in allowed_signers does not accept it" \
+      "(a principal outside its pattern, or a certificate not valid now). Fix the line, or renew the certificate."
+  fi
+  place
+  echo "signed index.json -> index.json.sig with a certificate (verified)"
+  echo "principal $principal, authority $authority"
+  echo
+  echo "The signature verifies only while the certificate is valid. Commit index.json and"
+  echo "index.json.sig; clients trust the authority's cert-authority line, not this key."
+  exit 0
+fi
+
+# The signature is made in the scratch directory, where no earlier one exists:
+# ssh-keygen -Y sign prompts before overwriting a .sig and, with stdin closed,
+# answers "no" and exits 0 -- which once left yesterday's signature in place as if
+# today's had been made.
+ssh-keygen -Y sign -f "$key" -n foreign-prompts "$pair/index.json" >/dev/null 2>&1 \
+  || refuse "ssh-keygen could not sign index.json with $key"
+# Never claim a signature without checking it: against the line this run publishes.
+printf '%s %s\n' "$identity" "$(cat "$key.pub")" > "$pair/allowed_signers"
+if ! ssh-keygen -Y verify -f "$pair/allowed_signers" -I "$identity" -n foreign-prompts \
+     -s "$pair/index.json.sig" < "$pair/index.json" >/dev/null 2>&1; then
+  refuse "the signature $key made does not verify against $key.pub" \
+    "Is $key.pub the public half of $key?"
 fi
 # Merge, do not overwrite: allowed_signers is also this workspace's trust root
 # for OTHER publishers' catalogs, and an earlier version replaced the whole file
@@ -93,12 +220,11 @@ with fpa_roots.state_lock(here):
             if (l.split() or [""])[0] != identity]
     fpa_roots.write_text_atomic(path, "\n".join(keep + [f"{identity} {pub.read_text().strip()}"]) + "\n")
 PY
-
-# Never claim a signature without checking it. This is the cheap half of the
-# whole mechanism, and skipping it is how the stale .sig went unnoticed.
+place
+# And once more in place, against the allowed_signers just written.
 if ! ssh-keygen -Y verify -f allowed_signers -I "$identity" -n foreign-prompts \
      -s index.json.sig < index.json >/dev/null 2>&1; then
-  echo "fp-sign: wrote a signature that does not verify -- refusing to claim success" >&2
+  echo "fp-sign: the signature in place does not verify against allowed_signers -- refusing to claim success" >&2
   exit 1
 fi
 fingerprint=$(ssh-keygen -lf "$key.pub" | awk '{print $2}')
@@ -106,7 +232,11 @@ echo "signed index.json -> index.json.sig (verified)"
 echo "published allowed_signers for identity '$identity'"
 echo "key fingerprint $fingerprint"
 echo
-echo "The private key stays in $key and is gitignored. Commit index.json,"
+if ignored; then
+  echo "The private key stays in $key and is gitignored. Commit index.json,"
+else
+  echo "The private key stays in $key; keep it out of every repository. Commit index.json,"
+fi
 echo "index.json.sig and allowed_signers; a managed agent needs exactly those three."
 echo "Publish the fingerprint somewhere other than the catalog -- a client registers with"
 echo "  fp-register <url> --key $fingerprint"
