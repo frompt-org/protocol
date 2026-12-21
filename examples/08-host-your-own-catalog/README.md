@@ -23,7 +23,9 @@ examples/08-host-your-own-catalog/run.sh
 
 A real catalog is served over https; this example uses a directory for each so it runs offline.
 A catalog's base is the address it is served from, so each catalog here is published at its own
-directory (`fp-init-catalog --url <dir>`) and signs under its domain's name. All of it happens in
+directory (`fp-init-catalog --url <dir>`) and signs under its domain's name. The client does not
+take that name: it trusts each key under a name derived from the address it registered
+(`at:…/catalog.acme.example`), and shows the catalog's own name only as the catalog's claim. All of it happens in
 temp directories with fresh keys, removed afterwards. No network.
 
 ## What passing looks like
@@ -35,9 +37,10 @@ fp-register: no key with fingerprint SHA256:000… in …/catalog.acme.example/a
 registered …/catalog.acme.example
   key SHA256:…
   pin version, by client
+the catalog calls its key "catalog.acme.example" -- its own claim, shown for information; this workspace trusts it as at:…/catalog.acme.example
 
 == 6. globex, also trusted, signs a manifest naming acme's catalog at serial 999999
-manifest verified: index.json signed by catalog.globex.example SHA256:…
+manifest verified: index.json signed by at:…/catalog.globex.example SHA256:…
 fp-verify: …/catalog.globex.example serves a manifest whose base is …/catalog.acme.example/prompts, not …/catalog.globex.example/prompts.
   -> refused, as it should be
 acme's catalog is untouched -- its base is its own address, and this client takes it

@@ -155,6 +155,15 @@ PY
   [ -z "$(reason find.err)" ] || echo "  ssh-keygen: $(reason find.err)" >&2
   exit 1
 fi
+# ssh-keygen -Y verify takes a principal of at most 1022 bytes (fpa_roots.MAX_PRINCIPAL);
+# a longer one in a hand-written trust root is named as the problem, not as "not signed".
+# Counted in bytes, not characters: a name outside ASCII takes more than one each.
+signer_bytes=$(printf '%s' "$signer" | LC_ALL=C wc -c | tr -d ' ')
+if [ "$signer_bytes" -gt 1022 ]; then
+  echo "fp-verify: the trust root names this signer with a principal $signer_bytes bytes long;" >&2
+  echo "  ssh-keygen verifies principals of up to 1022. Shorten that line -- failing closed." >&2
+  exit 2
+fi
 if ! verified=$(ssh-keygen -Y verify -f allowed_signers -I "$signer" -n foreign-prompts \
      -s index.json.sig < index.json 2>&1); then
   echo "fp-verify: index.json is NOT signed by $signer" >&2

@@ -29,7 +29,7 @@ Every tool is a plain script in [`bin/`](../../bin/). Each prints its full usage
 
 | Tool | Does | Usage |
 |---|---|---|
-| `fp-register / fp-unregister` | Record, or withdraw, a workspace's consent to a catalog; trust its key by fingerprint. | `fp-register <base> --key SHA256:… [--pin latest|version|digest]` or `--trust <file>` |
+| `fp-register / fp-unregister` | Record, or withdraw, a workspace's consent to a catalog; trust its key by fingerprint, under a name derived from the address (FPA M7a) — the http and https forms of an address share one on purpose. `--check-names` lists every trust-root name and what it is, read-only. | `fp-register <base> --key SHA256:… [--pin latest|version|digest]` or `--trust <file>`; `fp-register --check-names` |
 | `fp-resolve` | Resolve an id to verified bytes; with --from, only from a verified manifest. | `fp-resolve <id>[@version] [--from <base>] [--lock] [--record]` |
 | `fp-verify` | The managed path: signature, registered key, expiry, freshness, digest. For programs it also prints one `signed-with: key <fingerprint>` or `signed-with: certificate <authority>` line. | `fp-verify [<id>] [--from <base>] [--context registered|managed]` |
 | `fp-lock` | Pin what a team adopts; re-pinning is a reviewed diff. | `fp-lock [--check] [--update <id> [--from <base>]]` |

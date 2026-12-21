@@ -269,7 +269,12 @@ def parse_lock(path):
 # and cannot be read is never taken for an empty one: that would be a workspace that
 # forgot what it had accepted, so every reader refuses, naming the file.
 STATE = {"floors": "manifest-serials.json", "signers": "catalog-signers.json",
-         "addresses": "catalog-addresses.json"}
+         "addresses": "catalog-addresses.json",
+         # The trust-root line each key had when an unregister took it out, by
+         # fingerprint (read_names): registered again at an address the workspace
+         # binds to that name, a key gets its line back, and with it the floors
+         # and bindings recorded under its name.
+         "names": "key-names.json"}
 
 
 class StateError(Exception):
@@ -320,6 +325,50 @@ def read_trust_state(ws):
     for base, signer in implied.items():
         signers.setdefault(base, signer)
     return floors, signers, read_state(ws, "addresses")
+
+
+_FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
+_KEPT_PRINCIPAL = re.compile(r"at:[A-Za-z0-9._~/:@+%-]+|[A-Za-z0-9][A-Za-z0-9._@+-]*")
+
+
+def kept_line_ok(line):
+    """A trust-root line fit to be kept for a key and written back: one line, one
+    plain principal (a derived name, or a name as older clients wrote them), a
+    key, and no cert-authority option."""
+    if not isinstance(line, str) or any(c in line for c in "\r\n\0"):
+        return False
+    e = signers_entry(line)
+    return bool(e) and bool(_KEPT_PRINCIPAL.fullmatch(e[0])) and \
+        "cert-authority" not in [n for n, _ in e[1]]
+
+
+def read_names(ws):
+    """fingerprint -> the trust-root line its key had when an unregister took it
+    out: {} when there is none. Read as strictly as the other state: a file that
+    exists and is not exactly what this tool writes is a refusal."""
+    path = state_path(ws, "names")
+    d = path.parent
+    if os.path.lexists(d) and not (d.is_dir() and os.access(d, os.R_OK | os.X_OK)):
+        raise StateError(f"{d} is not a directory this tool can read")
+    if not os.path.lexists(path):
+        return {}
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError, RecursionError) as exc:
+        raise StateError(f"{path} cannot be read ({type(exc).__name__})") from None
+    keys = data.get("keys") if isinstance(data, dict) else None
+    if not (isinstance(data, dict) and set(data) == {"version", "keys"} and type(data["version"]) is int
+            and data["version"] == 1
+            and isinstance(keys, dict)
+            and all(isinstance(k, str) and _FINGERPRINT.fullmatch(k) and kept_line_ok(v)
+                    for k, v in keys.items())):
+        raise StateError(f"{path} is not in the form this tool writes")
+    return dict(keys)
+
+
+def write_names(ws, names):
+    write_text_atomic(state_path(ws, "names"),
+                      json.dumps({"version": 1, "keys": names}, indent=2, sort_keys=True) + "\n")
 
 
 def write_state(ws, kind, data):
@@ -392,6 +441,144 @@ def signers_entry(line):
     if opts and _split(opts, ",") is None:
         return None
     return principals, options, keytype, key
+
+
+# --- names a workspace gives the keys it registers (FPA.md M7a) ------------------
+# A registration writes the trust-root line under a name derived from the address
+# the pilot registered, never under a name the catalog serves. The served name is
+# not used.
+DERIVED_PREFIX = "at:"
+# The longest derived name written. ssh-keygen -Y verify accepts a principal of up
+# to 1022 characters (OpenSSH 9.6p1 and 10.2p1); the rest is margin.
+MAX_DERIVED_NAME = 512
+MAX_PRINCIPAL = 1022
+_KEEP = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~/:@+-")
+DERIVED = re.compile(r"at:[A-Za-z0-9._~/:@+%-]+")
+
+
+_NUMBERISH = re.compile(r"0[xX][0-9A-Fa-f]*|[0-9]+")
+
+
+def _host(host):
+    """One spelling for an IP literal host, written here rather than left to the
+    Python version: an IPv6 address compressed, an IPv4-mapped one as
+    ::ffff:a.b.c.d, a zone id after one `%` whether it was written %25 or %; an
+    IPv4 address as four decimal numbers. A host whose every dot-separated part is
+    a number, decimal or hex, and that is not four decimal numbers (127.1,
+    127.0x0.0.1, 0x7f000001) is refused: resolvers read such a host as an address,
+    in more than one way."""
+    import ipaddress
+    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if ":" in bare:
+        addr, pct, zone = bare.partition("%")
+        if pct and zone.startswith("25") and len(zone) > 2:
+            zone = zone[2:]
+        try:
+            a = ipaddress.IPv6Address(addr)
+        except ValueError:
+            raise ValueError(f"{host} is not an IPv6 address") from None
+        text = f"::ffff:{a.ipv4_mapped}" if a.ipv4_mapped else a.compressed
+        return f"[{text}%{zone}]" if pct else f"[{text}]"
+    parts = bare.split(".")
+    if parts and all(_NUMBERISH.fullmatch(x) for x in parts):
+        try:
+            canonical = str(ipaddress.IPv4Address(bare))
+        except ValueError:
+            canonical = None
+        if canonical != bare:
+            raise ValueError(f"{host}: write an IPv4 address as four decimal numbers")
+    return host
+
+
+def name_text(address):
+    """The address a derived name spells, before escaping. Each kind of address
+    has its own form, and no two kinds can spell the same text:
+      http(s)    `//` and the host in lower case (an IP literal in one spelling),
+                 a port other than the scheme's default, and the path -- the
+                 scheme dropped, so the http and https forms of one address give
+                 one text, on purpose: one key per address, whichever scheme a
+                 client fetched it by;
+      gh:        `gh:` and the repository in lower case, `@` and the ref as given;
+      directory  its real path, which begins with one `/`.
+    Trailing slashes are dropped."""
+    s = address
+    while len(s) > 1 and s.endswith("/"):
+        s = s[:-1]
+    if s.startswith("gh:"):
+        repo, at, ref = s[len("gh:"):].partition("@")
+        if not (repo and at and ref):
+            raise ValueError("a gh: catalog is gh:owner/repo@ref")
+        return f"gh:{repo.lower()}@{ref}"
+    if s.lower().startswith(("http://", "https://")):
+        raw = urlsplit(s)
+        n = urlsplit(normalize_base(s))
+        if "@" in raw.netloc or raw.query or raw.fragment or s.endswith(("?", "#")):
+            raise ValueError("a catalog address has no user, query or fragment")
+        host = _host(n.hostname or "")
+        if not host:
+            raise ValueError("an http(s) address needs a host")
+        port = f":{n.port}" if n.port is not None else ""
+        return f"//{host}{port}{n.path}"
+    real = os.path.realpath(s)
+    # POSIX lets a path begin with exactly two slashes; it is the root either way.
+    return "/" + real.lstrip("/")
+
+
+def escape_name(text):
+    """Every byte outside A-Za-z0-9._~/:@+- as %XX (UTF-8, upper-case hex), so the
+    result is never a pattern, a list, a quoted or split field, a comment, or a
+    certificate identity (which always holds a comma)."""
+    out = []
+    for b in text.encode("utf-8", "surrogateescape"):
+        c = chr(b)
+        out.append(c if b < 128 and c in _KEEP else f"%{b:02X}")
+    return "".join(out)
+
+
+def unescape_name(name):
+    """The text a derived name spells (the inverse of escape_name, after the prefix)."""
+    body = name[len(DERIVED_PREFIX):]
+    raw, i = bytearray(), 0
+    while i < len(body):
+        if body[i] == "%":
+            raw.append(int(body[i + 1:i + 3], 16))
+            i += 3
+        else:
+            raw.append(ord(body[i]))
+            i += 1
+    return raw.decode("utf-8", "surrogateescape")
+
+
+def address_key(address):
+    """The spelling fp-verify binds an address under (catalog-addresses.json): a
+    directory as its real path, a URL or gh: address normalised like a base."""
+    s = address.rstrip("/") or address
+    if not (s.startswith("gh:") or "://" in s):
+        s = os.path.realpath(s)
+    return normalize_base(s)
+
+
+def derived_name(address):
+    """The name this workspace gives the key it registers at an address (M7a)."""
+    return DERIVED_PREFIX + escape_name(name_text(address))
+
+
+def principal_key(principal):
+    """How two trust-root principals compare. A derived name compares exactly --
+    paths and refs differ by case for real -- and a served name, as written before
+    names were derived, without regard to case, as it always has. The two kinds
+    never compare equal."""
+    if principal.startswith(DERIVED_PREFIX):
+        return ("derived", principal)
+    return ("served", principal.lower())
+
+
+def printable_name(value):
+    """A name from a catalog, fit to print: shown only when it is one plain word of
+    printable ASCII of at most 200 characters; anything else is never echoed."""
+    if isinstance(value, str) and re.fullmatch(r"[!-~]{1,200}", value):
+        return value
+    return "(a name this client does not print)"
 
 
 def flag_value(argv, flag, tool):
