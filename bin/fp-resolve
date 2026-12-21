@@ -112,10 +112,15 @@ def tokens_of(value):
     return [t.strip() for t in value.split(",") if t.strip()]
 
 
-def read(source):
+def read(source, commit=None):
     """Return exact bytes. read_text() translates newlines, so a CRLF variant of a
     document hashed to the same digest as its LF original and passed verification
     -- the integrity check was checking a normalization, not the document."""
+    if source.startswith("git+"):
+        sys.path.insert(0, str(ROOT / "bin"))
+        import fpa_git
+        # The workspace's cache, where fp-verify fetched the commit it verified.
+        return fpa_git.read(source, WS, commit)
     if source.startswith("gh:"):
         import importlib.machinery
         import importlib.util
@@ -148,6 +153,7 @@ def main(argv):
         return 0 if ("-h" in flags or "--help" in flags) else 2
 
     origin = None
+    commit = None
     if "--from" in argv:
         origin = fpa_roots.flag_value(argv, "--from", "fp-resolve").rstrip("/")
         reg = registered(origin)
@@ -174,6 +180,10 @@ def main(argv):
                       "registered context (reason above).", file=sys.stderr)
                 return proc.returncode if proc.returncode in (1, 2) else 2
             manifest = json.loads(out.read_bytes().decode("utf-8"))
+            # A git catalog: read documents from the commit just verified, not whatever
+            # the branch points at by the time we get there.
+            side = out.with_name("index.json.commit")
+            commit = side.read_text().strip() if side.exists() else None
         pin_mode = reg["pin"] if isinstance(reg, dict) else "latest"
     else:
         manifest = local_manifest()
@@ -206,6 +216,8 @@ def main(argv):
             return 1
         if base:
             source = f"{base.rstrip('/')}/{entry['file']}"
+        elif origin and origin.startswith("git+"):
+            source = f"{origin}::prompts/{entry['file']}"
         elif origin:
             source = f"{origin}/prompts/{entry['file']}"
         else:
@@ -224,7 +236,7 @@ def main(argv):
         return 1
 
     try:
-        raw = read(source)
+        raw = read(source, commit)
     except Exception as exc:  # noqa: BLE001
         print(f"fp-resolve: cannot read {source} -- {exc}", file=sys.stderr)
         return 2
@@ -287,7 +299,8 @@ def main(argv):
     how = "pinned" if want_lock else ("registered" if origin else "indexed")
     asked = selector or "latest"
     record = (f"resolved={wanted}@{asked} version={entry['version']} "
-              f"digest={digest[:12]} source={source} verified={how}")
+              f"digest={digest[:12]} source={source} verified={how}"
+              + (f" commit={commit[:12]}" if commit else ""))
     if "--record" in flags:
         print(record)
         return 0

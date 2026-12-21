@@ -100,6 +100,8 @@ class Unreadable(Exception):
 def read_source(src):
     if src == "-":
         return sys.stdin.read()
+    if src.startswith("git+"):
+        return fetch_git(src)
     if src.startswith("gh:"):
         return fetch_gh(src)
     if src.startswith(("http://", "https://")):
@@ -111,6 +113,25 @@ def read_source(src):
         raise Unreadable(f"not valid UTF-8 ({exc})") from exc
     except OSError as exc:
         raise Unreadable(str(exc)) from exc
+
+
+def fetch_git(ref):
+    """git+<url>[@ref]::<path> -- a document in a catalog on any git server, read with
+    git itself and the caller's own git credential (bin/fpa_git.py)."""
+    import pathlib
+    here = pathlib.Path(__file__).resolve().parent
+    sys.path.insert(0, str(here))
+    import fpa_git
+    try:
+        raw = fpa_git.read(ref, here.parent)
+    except fpa_git.GitSourceError as exc:
+        raise Unreadable(str(exc)) from exc
+    if len(raw) > MAX_BYTES:
+        raise Unreadable(f"document exceeds {MAX_BYTES} bytes")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise Unreadable(f"not valid UTF-8 ({exc})") from exc
 
 
 def fetch_gh(ref):

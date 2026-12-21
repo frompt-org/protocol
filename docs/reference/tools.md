@@ -64,7 +64,8 @@ under a certificate, since a registration pins one key, and `fp-verify --context
 refuses one whether or not the workspace keeps a register. Checked with OpenSSH 10.2p1.
 
 A catalog is the address it is served from: `fp-verify --from <dir>` checks a catalog only when its
-`base` is that directory, and `--from https://…` only when its `base` is that URL. A publisher
+`base` is that directory, and `--from https://…` only when its `base` is that URL. A `gh:` or
+`git+` address names a repository rather than a `base`, so its `base` is not compared with it. A publisher
 checks a checkout of an https catalog with `fp-index --check` and `ssh-keygen -Y verify` against
 its own published key ([tutorial 3](../tutorials/03-publish-a-catalog.md)).
 
@@ -74,3 +75,18 @@ the tool checkout. Standing in a directory is not choosing it.
 The workspace never defaults to a catalog found on disk: a catalog directory is usually a clone of
 someone's repository, and a trust root read out of it would be that publisher vouching for
 themselves (FPA.md M7). The rule lives in one place, [`bin/fpa_roots.py`](../../bin/fpa_roots.py).
+
+## Catalog addresses
+
+What `--from` and `fp-register` accept:
+
+| Address | Reaches |
+|---|---|
+| `/opt/prompts` | a directory |
+| `https://prompts.example.com` | a static server, anonymously |
+| `git+https://git.example.com/team/frompts.git[@ref]` | a repository on any git server, with git's own credential |
+| `git+ssh://git@git.example.com/team/frompts.git[@ref]` | the same over SSH |
+| `git+file:///srv/git/frompts.git[@ref]` | a repository on this machine |
+| `gh:owner/repo@ref` | a GitHub repository, through the GitHub API |
+
+A document inside a git catalog is `<catalog>::<path>`, for `fp-lint`. Without `@ref`, a git catalog is read at its default branch. A git catalog is fetched into the workspace's `.fpa/git/`, and every file of one verification is read from the one commit fetched.

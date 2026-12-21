@@ -150,11 +150,21 @@ How bytes arrive is not the protocol's business. The digest is the constant; the
 ```
 https://frompts.example.com                                   your own domain
 https://raw.githubusercontent.com/frompt-org/catalog/main     public, anonymous
+git+https://git.example.com/team/frompts.git@main             any git server, with the credential git already uses
+git+ssh://git@git.example.com/team/frompts.git@main           the same over SSH, with your SSH key
 gh:frompt-org/catalog@main                                    the GitHub API, your own credential — works for a private catalog too
 /opt/prompts                                                  a path, airgapped
 ```
 
-`gh:` is the one that matters for a private catalog. It fetches through the GitHub API with the caller's own credential and returns the blob, not a rendering of it — verified byte-identical to the raw file, which is what makes the digest still mean something:
+For a private catalog, use git. `git+<url>[@ref]` reaches a catalog on any git server — hosted, self-hosted, or a bare repository on an SSH host — with git itself and whatever credential git already has: a credential helper or an SSH key. Who may read is whatever the server enforces. The catalog is fetched once into a cache under `.fpa/git/`, and the manifest and every document it vouches for are read from that one commit with `git cat-file`, so no checkout or line-ending conversion touches the bytes; the commit goes into every record. The ref may be a branch, a tag or a commit, and may contain `/`, so a document inside a git catalog is addressed as `<catalog>::<path>`. An address carrying a password is refused: it would be written into `fpa.registered` and printed in every record.
+
+```
+$ bin/fp-register git+https://git.example.com/team/frompts.git@main --pin latest
+$ bin/fp-resolve review-frontend --from git+https://git.example.com/team/frompts.git@main --record
+resolved=review-frontend@latest version=2.4.0 digest=… source=git+https://git.example.com/team/frompts.git@main::prompts/review-frontend/2.4.0.frompt.md verified=registered commit=…
+```
+
+`gh:` does the same through the GitHub API with the caller's own credential and returns the blob, not a rendering of it — verified byte-identical to the raw file, which is what makes the digest still mean something:
 
 ```
 $ export FPA_WORKSPACE=$(mktemp -d)       # a workspace of its own, empty
@@ -173,6 +183,6 @@ frompt-catalog".
 
 Signature, freshness and digest, against a repository nobody can read without permission. **Publishing is a decision about audience, not a prerequisite for the protocol working.**
 
-One caveat worth stating: a credentialed transport makes the *fetcher's* identity part of the story. For a fleet, that means a token per agent — a fine-grained PAT scoped to the catalog repo is the right granularity, and GitHub logs every read, which is an audit trail you get for free.
+One caveat worth stating: a credentialed transport makes the *fetcher's* identity part of the story. For a fleet, that means a credential per agent — a read-only token or deploy key scoped to the catalog repository is the right granularity, and the server logs every read, which is an audit trail you get for free.
 
 **Next:** [Tutorial 4 — run unattended](04-run-unattended.md).

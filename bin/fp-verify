@@ -97,6 +97,16 @@ tmproot=${TMPDIR:-/tmp}
 work=$(mktemp -d "${tmproot%/}/fp-verify.XXXXXXXX") || { echo "fp-verify: cannot make a scratch directory -- failing closed" >&2; exit 2; }
 trap 'rm -rf "$work"' EXIT
 trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+gitcommit=""
+case "$from" in
+  git+*)
+    # Any git server: git fetches with the caller's own credential (a helper or an
+    # SSH key) into the workspace's cache, and every file below is read from that
+    # one commit.
+    gitcommit=$(python3 "$tools/bin/fpa_git.py" fetch "$from" "$ws") || {
+      echo "fp-verify: cannot fetch $from -- cannot verify, failing closed" >&2; exit 2; }
+    ;;
+esac
 for f in index.json index.json.sig; do
   case "$from" in
     "")
@@ -111,6 +121,11 @@ for f in index.json index.json.sig; do
            -X GET -f "ref=$branch" > "$work/$f" 2>/dev/null; then
         echo "fp-verify: gh could not read $repo@$branch/$f -- cannot verify, failing closed" >&2
         exit 2
+      fi
+      ;;
+    git+*)
+      if ! python3 "$tools/bin/fpa_git.py" cat "$from" "$ws" "$gitcommit" "$f" > "$work/$f"; then
+        echo "fp-verify: cannot read $f from $from -- cannot verify, failing closed" >&2; exit 2
       fi
       ;;
     *://*)
@@ -296,14 +311,25 @@ fi
 # a valid signature on a stale manifest is not a current manifest.
 
 case "$base" in ""|/*|*://*|gh:*) ;; *) base="$orig_pwd/$base";; esac
-python3 - "$id" "$base" "$ws" "$from" "$context" "$manifest_out" "$floor_id" "$orig_pwd" "$tools/bin" <<'PY'
+python3 - "$id" "$base" "$ws" "$from" "$context" "$manifest_out" "$floor_id" "$orig_pwd" "$tools/bin" "$gitcommit" <<'PY'
 import hashlib, json, os, pathlib, sys, urllib.request
 sys.path.insert(0, sys.argv[9])
 import fpa_roots
 wanted, base, root, origin = sys.argv[1], sys.argv[2], pathlib.Path(sys.argv[3]), sys.argv[4]
 context, manifest_out, signer = sys.argv[5], sys.argv[6], sys.argv[7]
+gitcommit = sys.argv[10]
 # A relative --from names a directory where the caller stood; this runs elsewhere.
-origin_path = origin if origin.startswith(("/", "gh:")) or "://" in origin else os.path.join(sys.argv[8], origin)
+origin_path = (origin if origin.startswith(("/", "gh:", "git+")) or "://" in origin
+               else os.path.join(sys.argv[8], origin))
+
+
+def keep_manifest():
+    pathlib.Path(manifest_out).write_bytes(pathlib.Path("index.json").read_bytes())
+    if gitcommit:
+        # fp-resolve reads documents from the commit that was verified, never a newer one.
+        pathlib.Path(manifest_out + ".commit").write_text(gitcommit + "\n")
+
+
 manifest = json.load(open("index.json"))
 # Expiry first, because it is the half that needs no memory. A serial floor only
 # protects a client that has already seen something newer; a fresh agent, a wiped
@@ -356,13 +382,14 @@ floor_key = f"{catalog} {signer}"
 address = None
 if origin:
     address = fpa_roots.normalize_base(
-        origin if origin.startswith("gh:") or "://" in origin else os.path.realpath(origin_path))
+        origin if origin.startswith(("gh:", "git+")) or "://" in origin
+        else os.path.realpath(origin_path))
 # A catalog fetched from an http(s) address or a directory is the catalog that
 # address serves: its base is that address plus /prompts. A base is otherwise a
 # claim nobody checked, and it is what fpa.lock records for a reviewer to read.
-# A gh: address stands for a repository, not a base, so it is not compared (FPA.md
-# M6b says what that leaves).
-if address is not None and not address.startswith("gh:"):
+# A gh: or git+ address stands for a repository, not a base, so it is not compared
+# (FPA.md M6b says what that leaves).
+if address is not None and not address.startswith(("gh:", "git+")):
     if "://" in address:
         names_it = catalog == f"{address}/prompts"
     else:
@@ -458,8 +485,9 @@ def record_floor():
 if not wanted:
     record_floor()
     if manifest_out:
-        pathlib.Path(manifest_out).write_bytes(pathlib.Path("index.json").read_bytes())
-    print(f"manifest current: serial {serial} expires {not_after}")
+        keep_manifest()
+    print(f"manifest current: serial {serial} expires {not_after}"
+          + (f" commit {gitcommit[:12]}" if gitcommit else ""))
     sys.exit(0)
 wanted, _, selector = wanted.partition("@")
 group = next((p for p in manifest["prompts"] if p["id"] == wanted), None)
@@ -488,12 +516,17 @@ if not fpa_roots.safe_file(entry.get("file")):
 # base baked into whatever copy happened to be on disk.
 if base:
     src = f"{base.rstrip('/')}/{entry['file']}"
+elif origin.startswith("git+"):
+    src = f"{origin}::prompts/{entry['file']}"
 elif origin:
     src = f"{origin_path.rstrip('/')}/prompts/{entry['file']}"
 else:
     src = f"{manifest['base']}/{entry['file']}"
 try:
-    if src.startswith("gh:"):
+    if src.startswith("git+"):
+        import fpa_git
+        raw = fpa_git.read(src, root, gitcommit)
+    elif src.startswith("gh:"):
         import subprocess
         spec = src[3:]
         repo, _, rest = spec.partition("@")
@@ -526,7 +559,8 @@ if soon <= 3:
           file=sys.stderr)
 record_floor()
 if manifest_out:
-    pathlib.Path(manifest_out).write_bytes(pathlib.Path("index.json").read_bytes())
+    keep_manifest()
 print(f"authorized: {wanted} v{entry['version']} digest {got[:12]} "
-      f"contexts [{entry['contexts']}] serial {serial} expires {not_after} source {src}")
+      f"contexts [{entry['contexts']}] serial {serial} expires {not_after} source {src}"
+      + (f" commit {gitcommit[:12]}" if gitcommit else ""))
 PY

@@ -499,6 +499,8 @@ def name_text(address):
                  one text, on purpose: one key per address, whichever scheme a
                  client fetched it by;
       gh:        `gh:` and the repository in lower case, `@` and the ref as given;
+      git+       `git+`, the scheme, `//`, the host in lower case, a port if one is
+                 given, the path, and `@` and the ref if one is named -- no user;
       directory  its real path, which begins with one `/`.
     Trailing slashes are dropped."""
     s = address
@@ -509,6 +511,16 @@ def name_text(address):
         if not (repo and at and ref):
             raise ValueError("a gh: catalog is gh:owner/repo@ref")
         return f"gh:{repo.lower()}@{ref}"
+    if s.startswith("git+"):
+        git = _fpa_git()
+        try:
+            url, ref = git.parse(s)
+        except git.GitSourceError as exc:
+            raise ValueError(str(exc)) from None
+        p = urlsplit(url)
+        host = _host(p.hostname) if p.hostname else ""
+        port = f":{p.port}" if p.port is not None else ""
+        return f"git+{p.scheme}://{host}{port}{p.path}" + (f"@{ref}" if ref else "")
     if s.lower().startswith(("http://", "https://")):
         raw = urlsplit(s)
         n = urlsplit(normalize_base(s))
@@ -522,6 +534,15 @@ def name_text(address):
     real = os.path.realpath(s)
     # POSIX lets a path begin with exactly two slashes; it is the root either way.
     return "/" + real.lstrip("/")
+
+
+def _fpa_git():
+    """bin/fpa_git.py, the git transport, from beside this file."""
+    here = str(pathlib.Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import fpa_git
+    return fpa_git
 
 
 def escape_name(text):

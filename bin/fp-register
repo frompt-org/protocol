@@ -23,7 +23,8 @@ which is what keeps this inside FPA.md M7.
 The key goes into the trust root under a name this workspace derives from the
 address you registered (FPA.md M7a): `at:` and, for an http(s) address, `//`, its
 host in lower case, a port other than the default and its path; for a gh: address
-the repository in lower case and its ref; for a directory its real path -- every
+the repository in lower case and its ref; for a git+ address `git+`, its scheme,
+host in lower case, port, path and ref; for a directory its real path -- every
 other character written %XX. The name the catalog serves is shown, as its own
 claim, and not used. The http and https forms of one address share a name on
 purpose, so a different key for the other scheme is refused like any other new
@@ -170,6 +171,15 @@ def fetch_signers(base):
         lint = load_lint()
         spec = base[len("gh:"):]
         return lint.fetch_gh(f"gh:{spec}/allowed_signers")
+    if base.startswith("git+"):
+        # Fetched into a scratch cache: nothing in the workspace changes before the
+        # registration is committed.
+        git = fpa_roots._fpa_git()
+        scratch = tempfile.mkdtemp(prefix="fp-register-git-")
+        try:
+            return git.read(f"{base}::allowed_signers", scratch).decode("utf-8")
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
     if base.startswith(("http://", "https://")):
         return load_lint().fetch(f"{base}/allowed_signers")
     return pathlib.Path(base, "allowed_signers").read_text()
