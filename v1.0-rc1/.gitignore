@@ -1,0 +1,5 @@
+# made by "frompt sign examples", for the machine it runs on
+examples/index.json
+examples/index.json.sig
+examples/key.pub
+__pycache__/
